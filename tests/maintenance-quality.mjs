@@ -198,3 +198,148 @@ async function fixture(t, jobs = [], architecture = false) {
   };
   return { ...deps, deps, call, client, writes, mapWrites, get architectureLoads() { return architectureLoads; }, get visualizationReads() { return visualizationReads; }, get map() { return map; }, set map(value) { map = value; }, fail: () => { failCore = 1; }, race: () => { race = true; } };
 }
+
+
+const turnRequest = async (f, action, args = {}) => {
+  const response = await f.client.callTool({ name: "litsan_turn", arguments: { action, project: "alpha", ...args } });
+  assert.equal(response.isError, undefined, JSON.stringify(response)); return JSON.parse(response.content[0].text);
+};
+const completeAnswer = card => card.input.stage === "review" ? card.input.candidate : {
+  events: card.input.items.map((item, index) => event(item.ref, `Evidence ${index}`, `Recorded: ${item.user_text}`, `记录：${item.user_text}`)),
+  facts: card.input.items.map((item, index) => fact(item.ref, "user_text", item.user_text, "kept", [index], "decision"))
+};
+
+test("throughput: record delivers full input and reviewed work commits without opening another turn", async t => {
+  const f = await fixture(t, [makeJob("record-flow", [source("l1:record-flow", "Preserve rollback approval")])]);
+  await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet" });
+  const recorded = await turnRequest(f, "record", { user_text: "Inspect project", assistant_text: "Inspection finished." });
+  assert.equal(recorded.status, "complete"); const extract = recorded.inline_maintenance;
+  assert.ok(extract?.input); assert.equal(extract.input.stage, "extract");
+  const replay = await turnRequest(f, "record", { event_id: recorded.event_id, user_text: "Inspect project", assistant_text: "Inspection finished." });
+  assert.equal(replay.inline_maintenance.card_id, extract.card_id); assert.equal(replay.inline_maintenance.lease_token, extract.lease_token);
+  const wrong = await f.call("next", { project: "beta", inline_turn_event: recorded.event_id }); assert.equal(wrong.code, "wrong_project");
+  let result = await f.call("submit", { project: "alpha", inline_turn_event: recorded.event_id, card_id: extract.card_id, lease_token: extract.lease_token, answer: completeAnswer(extract) });
+  assert.equal(result.ok, true); assert.equal(f.writes.length, 0); assert.equal(result.inline_maintenance.input.stage, "review");
+  const review = result.inline_maintenance;
+  result = await f.call("submit", { project: "alpha", inline_turn_event: recorded.event_id, card_id: review.card_id, lease_token: review.lease_token, answer: completeAnswer(review) });
+  assert.equal(result.ok, true); assert.equal(result.set_status, "merged"); assert.equal(f.writes.length, 1);
+  assert.match(f.writes[0].content, /Preserve rollback approval/);
+  const after = await turnRequest(f, "record", { event_id: recorded.event_id, user_text: "Inspect project", assistant_text: "Inspection finished." });
+  assert.equal(after.inline_maintenance, undefined); assert.equal(f.writes.length, 1);
+});
+
+test("throughput: concurrent native-turn replays retain one deadline and one lease", async t => {
+  const f = await fixture(t, [makeJob("concurrent-record", [source("l1:concurrent-record", "Retain source evidence")])]);
+  await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet" });
+  const args = { turn_id: "native-turn-1", user_text: "Inspect", assistant_text: "Done" };
+  const records = await Promise.all(Array.from({ length: 4 }, () => turnRequest(f, "record", args)));
+  assert.equal(new Set(records.map(r => r.event_id)).size, 1);
+  assert.equal(new Set(records.map(r => r.inline_maintenance?.lease_token)).size, 1);
+  assert.ok(records[0].inline_maintenance?.lease_token);
+  const replay = await turnRequest(f, "record", { ...args, event_id: records[0].event_id });
+  assert.equal(replay.inline_maintenance.lease_token, records[0].inline_maintenance.lease_token);
+});
+
+test("throughput: commit fills a missed open claim but preserves explicit suppression and automation", async t => {
+  const f = await fixture(t, [makeJob("commit-fill", [source("l1:commit-fill", "Retain all requirements")])]);
+  await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet" });
+  for (const options of [{ inline_maintenance: false }, { origin: "automation" }, { origin: "agent" }, { trigger: "scheduled_wakeup" }]) {
+    const record = await turnRequest(f, "record", { user_text: "Check status", assistant_text: "Status recorded", ...options });
+    assert.equal(record.inline_maintenance, undefined);
+    assert.equal((await f.call("next", { project: "alpha", inline_turn_event: record.event_id })).code, "turn_unavailable");
+  }
+  const open = await turnRequest(f, "open", { user_text: "Proceed", inline_maintenance: false });
+  const committed = await turnRequest(f, "commit", { event_id: open.event_id, assistant_text: "Done" });
+  assert.ok(committed.inline_maintenance?.input);
+});
+
+test("throughput: corrected schema rejection continues automatically while unresolved failure stops", async t => {
+  const f = await fixture(t, [makeJob("corrected", [source("l1:corrected", "Keep safety checks")])]);
+  await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet" });
+  const record = await turnRequest(f, "record", { user_text: "Inspect", assistant_text: "Done" }), c = record.inline_maintenance;
+  const args = { project: "alpha", inline_turn_event: record.event_id, card_id: c.card_id, lease_token: c.lease_token };
+  const bad = await f.call("submit", { ...args, answer: {} }); assert.equal(bad.ok, false); assert.equal(bad.retryable, true);
+  const fixed = await f.call("submit", { ...args, answer: completeAnswer(c) });
+  assert.equal(fixed.ok, true); assert.equal(fixed.inline_maintenance.input.stage, "review"); assert.notEqual(fixed.dispatch.reason, "backoff");
+  const review = fixed.inline_maintenance;
+  assert.equal((await f.call("submit", { ...args, card_id: review.card_id, lease_token: review.lease_token, answer: {} })).ok, false);
+  assert.equal((await f.call("next", { project: "alpha", inline_turn_event: record.event_id })).dispatch.reason, "backoff");
+});
+
+test("throughput: high backlog completes six real extraction/review cards within one stable allowance", async t => {
+  const jobs = Array.from({ length: 10 }, (_, i) => ({ ...makeJob(`batch-${i}`, [source(`l1:batch-${i}`, `Retain requirement ${i}`)]), l2_append: true }));
+  const f = await fixture(t, jobs); await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet" });
+  const record = await turnRequest(f, "record", { user_text: "Process backlog", assistant_text: "Recorded" });
+  let card = record.inline_maintenance, result; const seen = new Set(); let used = 0;
+  for (let i = 0; card && i < 7; i++) {
+    assert.ok(!seen.has(card.card_id)); seen.add(card.card_id); used += card.est_tokens;
+    result = await f.call("submit", { project: "alpha", inline_turn_event: record.event_id, card_id: card.card_id, lease_token: card.lease_token, answer: completeAnswer(card) });
+    assert.equal(result.ok, true, JSON.stringify(result)); assert.equal(result.dispatch.total_token_budget, 20000); card = result.inline_maintenance;
+  }
+  assert.equal(seen.size, 6); assert.equal(result.dispatch.reason, "turn_cap"); assert.equal(f.writes.length, 3); assert.ok(used <= 20000);
+});
+
+test("throughput: larger budget repacks only untouched groups and retains every source", async t => {
+  const items = Array.from({ length: 8 }, (_, i) => source(`l1:pack-${i}`, `Requirement ${i}`, "original evidence ".repeat(80)));
+  const f = await fixture(t, [makeJob("pack", items)]);
+  const first = await nextCard({ ...f.deps, projectId: "alpha", harness: "memhub-in-turn:seed", inlineL2MaxTokens: 3000, inlineBranchId: "main" });
+  let before = await readMaintenanceStore(f.stateRoot, "acct"), original = before.sets.find(s => s.status === "open");
+  assert.ok(original.card_ids.length > 1);
+  await releaseCard({ ...f.deps, harness: "memhub-in-turn:seed", cardId: first.card.card_id, leaseToken: first.card.lease_token });
+  await nextCard({ ...f.deps, projectId: "alpha", harness: "memhub-in-turn:next", inlineL2MaxTokens: 5000, inlineBranchId: "main" });
+  let after = await readMaintenanceStore(f.stateRoot, "acct"); assert.deepEqual(after.sets.find(s => s.set_id === original.set_id).card_ids, original.card_ids, "attempted group cannot be rebuilt");
+  const untouched = await fixture(t, [makeJob("pack-untouched", items)]);
+  await nextCard({ ...untouched.deps, projectId: "alpha", harness: "memhub-in-turn:seed", inlineL2MaxTokens: 3000, inlineBranchId: "main", resumeInlineOnly: true });
+  before = await readMaintenanceStore(untouched.stateRoot, "acct"); original = before.sets.find(s => s.status === "open");
+  await nextCard({ ...untouched.deps, projectId: "alpha", harness: "memhub-in-turn:pack", inlineL2MaxTokens: 5000, inlineBranchId: "main" });
+  after = await readMaintenanceStore(untouched.stateRoot, "acct"); const compact = after.sets.find(s => s.set_id === original.set_id);
+  assert.ok(compact.card_ids.length < original.card_ids.length);
+  assert.deepEqual(compact.card_ids.flatMap(id => after.cards.find(c => c.card_id === id).input.items), items);
+});
+
+test("cadence: ordinary conversations digest their new source and repay old backlog through reviewed commits", async t => {
+  const old = Array.from({ length: 4 }, (_, i) => ({ ...makeJob('debt-' + i, [source('l1:debt-' + i, 'Preserve old requirement ' + i)]), l2_append: true }));
+  const f = await fixture(t, old); await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: 'quiet' });
+  const pending = [], writes = [];
+  for (let round = 0; round < 3; round++) {
+    const ledger = JSON.parse(await readFile(join(f.stateRoot, 'distillation', 'jobs.json'), 'utf8'));
+    ledger.jobs.push({ ...makeJob('new-' + round, [source('l1:new-' + round, 'Preserve new requirement ' + round)]),
+      l2_append: true, created_at: new Date().toISOString() });
+    await writeFile(join(f.stateRoot, 'distillation', 'jobs.json'), JSON.stringify(ledger));
+    const record = await turnRequest(f, 'record', { turn_id: 'cadence-' + round, user_text: 'Normal project question ' + round, assistant_text: 'Normal answer.' });
+    let c = record.inline_maintenance;
+    for (let step = 0; c && step < 8; step++) {
+      assert.equal(c.kind, 'l2_chunk');
+      const result = await f.call('submit', { project: 'alpha', inline_turn_event: record.event_id, card_id: c.card_id,
+        lease_token: c.lease_token, answer: completeAnswer(c) });
+      assert.equal(result.ok, true, JSON.stringify(result)); c = result.inline_maintenance;
+    }
+    pending.push((await listDistillationJobs(f.stateRoot, 'acct')).filter(j => j.target === 'l2' && j.status === 'pending').length);
+    writes.push(f.writes.length);
+  }
+  assert.deepEqual(pending, [2, 1, 0]); assert.deepEqual(writes, [3, 5, 7]);
+  const before = await readMaintenanceOfferState(f.stateRoot, 'acct', Date.now());
+  const stats = await queueStatus({ ...f.deps, projectId: 'alpha', detailed: true, dry: true });
+  assert.equal(stats.conversation_cadence.opportunities_24h, 3);
+  assert.equal(stats.conversation_cadence.committed_l2_revisions, 7);
+  assert.equal(stats.conversation_cadence.pending_sources, 0);
+  assert.equal(stats.conversation_cadence.net_sources, 4);
+  assert.deepEqual(await readMaintenanceOfferState(f.stateRoot, 'acct', Date.now()), before, 'monitoring must not create an opportunity');
+});
+
+test("cadence: time spent on the user task does not exhaust extraction-to-review continuation", async t => {
+  const f = await fixture(t, [makeJob('long-task', [source('l1:long-task', 'Preserve validation evidence')])]);
+  await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: 'quiet' });
+  const opened = await turnRequest(f, 'open', { user_text: 'Normal coding task' });
+  const path = join(f.stateRoot, 'maintenance', 'card-log.jsonl');
+  const logs = (await readFile(path,'utf8')).trim().split('\n').map(JSON.parse);
+  for (const entry of logs) if (entry.outcome === 'leased') entry.ts = new Date(Date.now() - 600000).toISOString();
+  await writeFile(path, logs.map(e => JSON.stringify(e)).join('\n') + '\n');
+  const committed = await turnRequest(f, 'commit', { event_id: opened.event_id, assistant_text: 'Coding task completed.' });
+  assert.equal(committed.inline_maintenance.card_id, opened.inline_maintenance.card_id);
+  const card = committed.inline_maintenance;
+  const result = await f.call('submit', { project: 'alpha', inline_turn_event: committed.event_id, card_id: card.card_id,
+    lease_token: card.lease_token, answer: completeAnswer(card) });
+  assert.equal(result.ok, true); assert.equal(result.inline_maintenance.input.stage, 'review');
+  assert.notEqual(result.dispatch.reason, 'time_budget');
+});

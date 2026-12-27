@@ -217,7 +217,7 @@ async function captureToolSurface(client) {
   assert.deepEqual(tools.map(tool => tool.name).sort(), ["litsan_branch", "litsan_card", "litsan_distill", "litsan_memory", "litsan_result", "litsan_skill", "litsan_todo", "litsan_context", "litsan_project", "litsan_project_list", "litsan_project_manage", "litsan_turn"].sort());
 
   // litsan_context — global recall only, deterministic fake Core hits.
-  const context = await callJson(client, "litsan_context", { query: "surface snapshot context" });
+  const context = await callJson(client, "litsan_context", { query: "surface snapshot context", detail: "brief" });
   assert.equal(context.isError, false);
   success("litsan_context", {
     resolvedProjectId: context.body.resolvedProjectId,

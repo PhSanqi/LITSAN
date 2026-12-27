@@ -1,6 +1,7 @@
 import type { ProjectReader } from "./core/ports/projects.js";
 import type { AccountId } from "./contracts/identity.js";
-import { distillationResultTimestamp, listDistillationJobs } from "./distillation-jobs.js";
+import { distillationResultTimestamp, readDistillationJobsSnapshot } from "./distillation-jobs.js";
+import { hasColdField } from "./cold-ledger.js";
 
 export interface DistillationConsolidationDeps {
   projects: Pick<ProjectReader, "resolve" | "storageIds">;
@@ -39,10 +40,10 @@ export async function planDistillationConsolidation(input: {
   const canonicalProject = await input.runtime.projects.resolve(input.runtime.accountId, input.projectId);
   if (!canonicalProject) throw new Error(`unknown or inactive project: ${input.projectId}`);
   const projectStorageIds = new Set(await input.runtime.projects.storageIds(input.runtime.accountId, canonicalProject));
-  const jobs = await listDistillationJobs(input.stateRoot, input.runtime.accountId);
+  const jobs = await readDistillationJobsSnapshot(input.stateRoot, input.runtime.accountId);
   const targetJobs = jobs
     .filter((job) => job.status === "completed" && job.target === input.kind &&
-      job.result_kind === input.kind && Boolean(job.result_id) && Boolean(job.result_content?.trim()) &&
+      job.result_kind === input.kind && Boolean(job.result_id) && hasColdField(job as never, "result_content") &&
       Boolean(job.project_id && projectStorageIds.has(job.project_id)))
     .sort((a, b) =>
       (distillationResultTimestamp(a) ?? "").localeCompare(distillationResultTimestamp(b) ?? "") ||
@@ -54,7 +55,7 @@ export async function planDistillationConsolidation(input: {
     ? unique(targetJobs.flatMap((job) => job.evidence_refs).filter((ref) => ref.startsWith("l1:")))
     : unique(jobs
         .filter((job) => job.status === "completed" && job.target === "l2" && job.result_kind === "l2" &&
-          Boolean(job.result_id) && Boolean(job.result_content?.trim()) && Boolean(job.project_id && projectStorageIds.has(job.project_id)))
+          Boolean(job.result_id) && hasColdField(job as never, "result_content") && Boolean(job.project_id && projectStorageIds.has(job.project_id)))
         .sort((a, b) =>
           (distillationResultTimestamp(a) ?? "").localeCompare(distillationResultTimestamp(b) ?? "") ||
           a.job_id.localeCompare(b.job_id)

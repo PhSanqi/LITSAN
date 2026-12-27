@@ -637,7 +637,7 @@ function localEmbeddingConfig(embedding) {
         provider: "local",
         sourceProvider: "local",
         endpoint: undefined,
-        model: DEFAULT_LITSAN_CONFIG.embedding.model,
+        model: optionalString(embedding.model) ?? DEFAULT_LITSAN_CONFIG.embedding.model,
         apiKey: undefined,
         extraHeaders: undefined,
         extraBody: undefined,

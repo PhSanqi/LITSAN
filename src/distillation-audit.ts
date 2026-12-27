@@ -10,8 +10,9 @@ import {
   effectiveDistillationFailureKind,
   getDistillationConfig,
   latestCompletedL3ByProject,
-  listDistillationJobs
+  readDistillationJobsSnapshot
 } from "./distillation-jobs.js";
+import { hasColdField } from "./cold-ledger.js";
 import { inspectDerivedL3Claims } from "./distillation-derived-provenance.js";
 import { resolveCaptureProject } from "./capture-project-resolution.js";
 import { captureAssignmentSnapshot } from "./capture-project-assignments.js";
@@ -120,7 +121,7 @@ export async function auditDistillationPipeline(input: {
   const config = await getDistillationConfig(input.stateRoot);
   const [captureSnapshot, jobs] = await Promise.all([
     readCaptureAuditSnapshot(input.stateRoot, input.accountId),
-    listDistillationJobs(input.stateRoot, input.accountId)
+    readDistillationJobsSnapshot(input.stateRoot, input.accountId)
   ]);
   const { stats, completeUningested, ingestedComplete: captures } = captureSnapshot;
   const reviewableCompleteUningested = completeUningested.filter((event) => !isLegacySyntheticCaptureEntry(event));
@@ -128,13 +129,41 @@ export async function auditDistillationPipeline(input: {
   const completedL2 = jobs.filter((job) =>
     job.status === "completed" &&
     job.result_kind === "l2" &&
-    Boolean(job.project_id && job.result_id && job.result_content && distillationResultTimestamp(job))
+    Boolean(job.project_id && job.result_id && hasColdField(job as never, "result_content") && distillationResultTimestamp(job))
   );
+  // Latest explicit user-authorized L3 replacement per project (completed L3 backed by an L1 confirmation ref).
+  const latestManualL3TimestampByProject = new Map<string, string>();
+  let latestManualL4Timestamp: string | null = null;
+  for (const job of jobs) {
+    if (job.status !== "completed" || !job.result_id) continue;
+    const ts = distillationResultTimestamp(job);
+    if (!ts || !job.evidence_refs.some((ref) => ref.startsWith("l1:"))) continue;
+    if (job.target === "l3" && job.result_kind === "l3" && job.project_id) {
+      const prev = latestManualL3TimestampByProject.get(job.project_id);
+      if (!prev || ts > prev) latestManualL3TimestampByProject.set(job.project_id, ts);
+    } else if (job.target === "l4" && job.result_kind === "l4" && job.project_id === null) {
+      if (!latestManualL4Timestamp || ts > latestManualL4Timestamp) latestManualL4Timestamp = ts;
+    }
+  }
+  const resolvedManualProject = new Map<string, string | null>();
+  const resolveManualProject = async (projectId: string): Promise<string> => {
+    if (!resolvedManualProject.has(projectId)) {
+      resolvedManualProject.set(projectId, await input.resolveProject(projectId));
+    }
+    return resolvedManualProject.get(projectId) ?? projectId;
+  };
   const missingDerivedL3: typeof completedL2 = [];
   const conflictingDerivedL3: Array<{ source: typeof completedL2[number]; reason: string }> = [];
   for (const source of completedL2) {
     const claim = inspectDerivedL3Claims(jobs, source);
     if (claim.state === "missing") {
+      const canonicalProject = source.project_id ? await resolveManualProject(source.project_id) : undefined;
+      const manualL3Ts = source.project_id
+        ? (latestManualL3TimestampByProject.get(source.project_id) ??
+            (canonicalProject ? latestManualL3TimestampByProject.get(canonicalProject) : undefined))
+        : undefined;
+      const sourceTs = distillationResultTimestamp(source);
+      if (manualL3Ts && sourceTs && manualL3Ts >= sourceTs) continue;
       missingDerivedL3.push(source);
       continue;
     }
@@ -161,10 +190,14 @@ export async function auditDistillationPipeline(input: {
       job.evidence_refs.length === expectedRefs.length &&
       [...job.evidence_refs].sort().every((ref, index) => ref === expectedRefs[index])
     );
+    const newestL3Ts = expected.reduce((max, item) => (item.timestamp > max ? item.timestamp : max), "");
+    const coveredByManualL4 = Boolean(latestManualL4Timestamp && newestL3Ts && latestManualL4Timestamp >= newestL3Ts);
     let reason: "missing_claim" | "multiple_claims" | "scope_mismatch" | "evidence_mismatch" | undefined;
     if (matches.length === 0) {
-      currentL3SetMissingL4 = 1;
-      reason = "missing_claim";
+      if (!coveredByManualL4) {
+        currentL3SetMissingL4 = 1;
+        reason = "missing_claim";
+      }
     } else if (matches.length > 1) {
       currentL3SetConflictingL4 = 1;
       reason = "multiple_claims";
@@ -215,6 +248,9 @@ export async function auditDistillationPipeline(input: {
     job.evidence_refs.map((ref) => `${job.project_id ?? ""}\0${ref}`)
   ));
   const usedEvidenceRefs = new Set(jobs.filter((job) => job.target === "l2").flatMap((job) => job.evidence_refs));
+  const confirmationL1Refs = new Set(jobs.filter((job) =>
+    (job.target === "l3" || job.target === "l4") && job.status === "completed" && job.result_kind === job.target
+  ).flatMap((job) => job.evidence_refs.filter((ref) => ref.startsWith("l1:"))));
   const resolved = new Map<string, string | null>();
   let beforeCutover = 0;
   let unresolvedProject = 0;
@@ -246,6 +282,10 @@ export async function auditDistillationPipeline(input: {
       continue;
     }
     if (distillationExclusion(event)) {
+      skippedRelation += 1;
+      continue;
+    }
+    if (confirmationL1Refs.has(`l1:${event.event_id}`)) {
       skippedRelation += 1;
       continue;
     }

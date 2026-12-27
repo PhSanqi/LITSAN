@@ -2,8 +2,8 @@ import {
   distillationResultTimestamp,
   enqueueDerivedDistillationJob,
   latestCompletedL3ByProject,
-  listDistillationJobs,
-  type DistillationJob
+  readDistillationJobsSnapshot,
+  type JobView
 } from "./distillation-jobs.js";
 import {
   completedL2EvidenceRef,
@@ -25,7 +25,7 @@ export async function reconcileCompletedL2DerivedJob(input: {
   dryRun: boolean;
 }): Promise<Record<string, unknown>> {
   const { stateRoot, accountId, jobId, projectId } = input;
-  const jobs = await listDistillationJobs(stateRoot, accountId);
+  const jobs = await readDistillationJobsSnapshot(stateRoot, accountId);
   const source = checkedSource(jobs.find((item) => item.job_id === jobId), projectId);
   const evidenceRef = completedL2EvidenceRef(source);
   const claim = inspectDerivedL3Claims(jobs, source);
@@ -51,7 +51,7 @@ export async function reconcileCompletedL2DerivedJob(input: {
   // A source Job is immutable after completion, but recheck after the
   // read-only preflight to reject concurrent store repair/replacement.
   const latest = checkedSource(
-    (await listDistillationJobs(stateRoot, accountId)).find((item) => item.job_id === jobId),
+    (await readDistillationJobsSnapshot(stateRoot, accountId)).find((item) => item.job_id === jobId),
     projectId
   );
   if (latest.result_id !== source.result_id ||
@@ -98,7 +98,7 @@ export async function reconcileCurrentL4DerivedJob(input: {
   dryRun: boolean;
 }): Promise<Record<string, unknown>> {
   const { stateRoot, accountId, jobId } = input;
-  const jobs = await listDistillationJobs(stateRoot, accountId);
+  const jobs = await readDistillationJobsSnapshot(stateRoot, accountId);
   const source = checkedL3Source(jobs.find((item) => item.job_id === jobId));
   const snapshot = currentL3Snapshot(jobs);
   if (snapshot.length < 2) {
@@ -147,7 +147,7 @@ export async function reconcileCurrentL4DerivedJob(input: {
     };
   }
 
-  const latestJobs = await listDistillationJobs(stateRoot, accountId);
+  const latestJobs = await readDistillationJobsSnapshot(stateRoot, accountId);
   const latestSnapshot = currentL3Snapshot(latestJobs);
   if (JSON.stringify(l4Evidence(latestSnapshot)) !== JSON.stringify(evidence)) {
     throw new Error("current L3 evidence set changed during L4 reconciliation");
@@ -186,11 +186,11 @@ export async function reconcileCurrentL4DerivedJob(input: {
   };
 }
 
-function currentL3Snapshot(jobs: DistillationJob[]): DistillationJob[] {
+function currentL3Snapshot(jobs: readonly JobView[]): JobView[] {
   return latestCompletedL3ByProject(jobs);
 }
 
-function l4Evidence(snapshot: DistillationJob[]) {
+function l4Evidence(snapshot: readonly JobView[]) {
   return snapshot.map((item) => ({
     ref: `l3:${item.result_id}:${item.job_id}`,
     kind: "artifact" as const,
@@ -202,7 +202,7 @@ function l4Evidence(snapshot: DistillationJob[]) {
   }));
 }
 
-function checkedL3Source(job: DistillationJob | undefined): DistillationJob {
+function checkedL3Source(job: JobView | undefined): JobView {
   if (!job) throw new Error("completed L3 source job not found for account");
   if (job.target !== "l3" || job.result_kind !== "l3" ||
       job.status !== "completed" || !job.project_id ||
@@ -213,7 +213,7 @@ function checkedL3Source(job: DistillationJob | undefined): DistillationJob {
   return job;
 }
 
-function checkedSource(job: DistillationJob | undefined, projectId: string): DistillationJob {
+function checkedSource(job: JobView | undefined, projectId: string): JobView {
   if (!job) throw new Error("completed L2 source job not found for account");
   if (job.target !== "l2" || job.result_kind !== "l2" ||
       job.status !== "completed" || job.project_id !== projectId ||

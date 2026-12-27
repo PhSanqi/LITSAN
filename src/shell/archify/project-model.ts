@@ -5,7 +5,8 @@ import { listCaptureIndexEntries } from "../../capture.js";
 import { readMaintenanceStore } from "../../maintenance-store.js";
 import { architectureDocRefs } from "../../archify/map-bootstrap.js";
 import type { ProjectArchitectureSource } from "../../architecture-source.js";
-import { listDistillationJobs } from "../../distillation-jobs.js";
+import { readDistillationJobsSnapshot } from "../../distillation-jobs.js";
+import { hasColdField } from "../../cold-ledger.js";
 
 export interface ProjectModelBuilderDeps {
   accountId: string;
@@ -23,7 +24,7 @@ export async function buildProjectModel(deps: ProjectModelBuilderDeps, input: {
   todos: ProjectModelTodo[];
 }): Promise<ProjectModel> {
   const [allJobs, storageIdsList] = await Promise.all([
-    listDistillationJobs(input.stateRoot, deps.accountId),
+    readDistillationJobsSnapshot(input.stateRoot, deps.accountId),
     deps.projects.storageIds(deps.accountId, input.projectId)
   ]);
   const cognitive = await deps.architecture.inspectProjectCognitiveMap({
@@ -36,9 +37,9 @@ export async function buildProjectModel(deps: ProjectModelBuilderDeps, input: {
       job.status === "completed" &&
       job.target === "l2" &&
       job.result_kind === "l2" &&
+      Boolean(job.project_id && storageIds.has(job.project_id)) &&
       Boolean(job.result_id) &&
-      Boolean(job.result_content?.trim()) &&
-      Boolean(job.project_id && storageIds.has(job.project_id))
+      hasColdField(job as never, "result_content")
     )
     .map((job) => ({
       ref: `l2:${job.result_id}:${job.job_id}`,

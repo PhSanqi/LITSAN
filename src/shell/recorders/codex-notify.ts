@@ -2,11 +2,12 @@ import { brand } from "../../brand.mjs";
 import { initiatorFromEnv } from "./config.js";
 import { Recorder } from "./state.js";
 import { classify } from "./classify.js";
-import { inlineCardContext } from "./inline-card.js";
+import { recordedTurnContext, recorderDisabled } from "./inline-card.js";
 import { randomUUID } from "node:crypto";
 
 export async function codexNotify(payload: Record<string, unknown>, recorder: Recorder): Promise<void> {
   if (payload.type !== "agent-turn-complete") return;
+  if (recorderDisabled()) return;
   if (typeof payload["thread-id"] !== "string" || typeof payload["turn-id"] !== "string" ||
       !Array.isArray(payload["input-messages"]) || payload["input-messages"].some(message => typeof message !== "string") ||
       typeof payload["last-assistant-message"] !== "string") throw new Error("Invalid Codex notify payload");
@@ -24,6 +25,7 @@ export async function codexInlineHook(event: string, payload: Record<string, unk
   const session = payload.session_id, turn = payload.turn_id;
   if (typeof session !== "string" || !session || typeof turn !== "string" || !turn) throw new Error("Codex hook requires session_id and turn_id");
   if (event === "Stop" && payload.stop_hook_active === true) return;
+  if (recorderDisabled()) return;
   const key = `codex-inline:${session}`, turnId = `codex:${turn}`;
   await recorder.locked(key, async () => {
     const state = await recorder.load(key);
@@ -44,7 +46,8 @@ export async function codexInlineHook(event: string, payload: Record<string, unk
       const data = opened && typeof opened === "object" ? opened as Record<string, unknown> : {};
       const eventId = typeof data.event_id === "string" ? data.event_id : allocated;
       if (eventId) { state.turn.event_id = eventId; await recorder.save(key, state); }
-      const context = `${brand.displayName} recorder active: the hook records this turn; do not call litsan_turn open or commit yourself.` + inlineCardContext(eventId);
+      const context = recordedTurnContext({ eventId, firstTurn: state.sequence === 1, project: base.project,
+        notice: `${brand.displayName} recorder active: the hook records this turn; do not call litsan_turn open or commit yourself.` });
       recorder.io.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: context } }) + "\n");
       return;
     }

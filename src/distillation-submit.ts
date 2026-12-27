@@ -18,13 +18,14 @@ import {
   enqueueDerivedDistillationJob,
   failDistillationJobForLeaseGeneration,
   latestCompletedL3ByProject,
-  listDistillationJobs,
+  findDistillationJob, readDistillationJobsSnapshot, type JobView,
   prepareDistillationLeaseForExternalWrite,
   quarantineDistillationJobAfterCoreCommit,
   recordCompletedDistillationRevision,
   type DistillationEvidenceItem,
   type DistillationJob
 } from "./distillation-jobs.js";
+import { hasColdField } from "./cold-ledger.js";
 import { globalStateArtifactId, globalStateEvidenceRef, GLOBAL_STATE_TITLE } from "./global-state.js";
 
 import { assertSkillVersion } from "./skill-version.js";
@@ -59,10 +60,7 @@ export async function submitDistillationControl(input: {
 }): Promise<Record<string, unknown>> {
   const { args, stateRoot, runtime, sourceHarness, leaseToken, resolveToolScope, validateDistillationEvidenceChain } = input;
     const jobId = optionalString(args.job_id);
-    let jobs = jobId ? await listDistillationJobs(stateRoot, runtime.accountId) : [];
-    let job = jobId
-      ? jobs.find((item) => item.job_id === jobId)
-      : undefined;
+    let job = jobId ? await findDistillationJob(stateRoot, runtime.accountId, jobId) : undefined;
     if (jobId && !job) throw new Error("distillation job not found for account");
     if (job?.branch_id && job.l2_restructure) throw new Error("restructure_job_not_branch");
     if (job?.l2_restructure && args.operator_confirmation !== `restructure:${job.l2_restructure.base_ref}`) {
@@ -258,8 +256,9 @@ export async function submitDistillationControl(input: {
     let commit: ArtifactCommit | undefined;
     try { commit = JSON.parse(await readFile(commitPath, "utf8")) as ArtifactCommit; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    jobs = await listDistillationJobs(stateRoot, runtime.accountId);
-    job = jobId ? jobs.find((item) => item.job_id === jobId) : undefined;
+    const jobs = await readDistillationJobsSnapshot(stateRoot, runtime.accountId);
+    const currentJob = jobId ? jobs.find(item => item.job_id === jobId) : undefined;
+    job = currentJob ? structuredClone(currentJob) as DistillationJob : undefined;
     if (jobId && !job) throw new Error("distillation job not found for account");
     const replay = commit?.candidateHash === candidateHash && !commit.rejected;
     if (job?.l2_restructure && projectId) {
@@ -274,7 +273,7 @@ export async function submitDistillationControl(input: {
     }
     if (replay && commit?.response && args.dry_run !== true) {
       const resultId = memoryResultId(commit.coreResult);
-      const retired = (await listDistillationJobs(stateRoot, runtime.accountId, true))
+      const retired = (await readDistillationJobsSnapshot(stateRoot, runtime.accountId, true))
         .some(item => item.result_id === resultId && item.result_retirement);
       if (retired) throw new Error("recorded artifact result is retired; replay cannot restore it; submit a new approved candidate");
       if (runtime.memoryClient && resultId) {
@@ -312,7 +311,7 @@ export async function submitDistillationControl(input: {
     if ((kind === "l3" || kind === "l4") && !(replay && commit?.coreResult) &&
       (await getDistillationConfig(stateRoot)).promotion_review_accounts?.includes(runtime.accountId)) {
       const current = jobs.filter(j => j.status === "completed" && j.result_kind === kind && j.project_id === projectId &&
-        j.result_id && j.result_content && !j.result_retirement).sort((a, b) =>
+        j.result_id && !j.result_retirement && hasColdField(j as never, "result_content")).sort((a, b) =>
         Date.parse(b.result_committed_at ?? b.completed_at ?? "") - Date.parse(a.result_committed_at ?? a.completed_at ?? ""))[0];
       const baseRef = current ? `${kind}:${current.result_id}:${current.job_id}` : undefined;
       return { ok: true, status: "awaiting_user_review", written: false, kind, scope, project: projectId, job_id: jobId,
@@ -502,6 +501,7 @@ export async function submitDistillationControl(input: {
           accountId: runtime.accountId,
           target: "l3",
           projectId,
+          coalescePending: true,
           evidence: [{
             ref: `l2:${resultId}:${completedRevision.job_id}`,
             kind: "artifact",
@@ -514,7 +514,7 @@ export async function submitDistillationControl(input: {
         });
       } else if (kind === "l3") {
         const latestByProject = latestCompletedL3ByProject(
-          await listDistillationJobs(stateRoot, runtime.accountId)
+          await readDistillationJobsSnapshot(stateRoot, runtime.accountId)
         );
         if (latestByProject.length >= 2) {
           queuedNext = await (input.enqueueDerived ?? enqueueDerivedDistillationJob)({
@@ -522,6 +522,7 @@ export async function submitDistillationControl(input: {
             accountId: runtime.accountId,
             target: "l4",
             projectId: null,
+            coalescePending: true,
             evidence: latestByProject.map((item) => ({
               ref: `l3:${item.result_id}:${item.job_id}`,
               kind: "artifact",
@@ -569,6 +570,7 @@ export async function submitDistillationControl(input: {
           accountId: runtime.accountId,
           target: "l3",
           projectId,
+          coalescePending: true,
           evidence: [{
             ref: `l2:${resultId}:${completedRevision.job_id}`,
             kind: "artifact",
@@ -711,7 +713,7 @@ function canonicalLayerTitle(kind: "l2" | "l3", projectId: string): string {
 }
 
 function assertRoutineL2PreservesCanonicalTimeline(input: {
-  jobs: DistillationJob[];
+  jobs: readonly JobView[];
   projectId: string;
   jobProjectId: string | null;
   content: string;

@@ -2,14 +2,16 @@ import type { DistillationJob } from "../../contracts/distillation.js";
 
 /** Shared with the routine heading guard so restructure fences the same base. */
 /** `includeRetired` keeps the routine heading guard's original selection (it never skipped retired revisions). */
-export function latestCanonicalL2(jobs: DistillationJob[], projectId: string, jobProjectId: string | null = projectId,
-  options: { includeRetired?: boolean } = {}): DistillationJob | undefined {
+export function latestCanonicalL2<T extends import("../../contracts/maintenance.js").MaintenanceReadonly<DistillationJob>>(jobs: readonly T[], projectId: string, jobProjectId: string | null = projectId,
+  options: { includeRetired?: boolean } = {}): T | undefined {
   const projectIds = new Set([projectId, jobProjectId]);
+  // Sort newest first before inspecting result_content so ColdLedger v3 only
+  // hydrates the winning revision instead of every historical L2 snapshot.
   return jobs.filter(item => item.status === "completed" && item.target === "l2" && item.result_kind === "l2" &&
-    (options.includeRetired || !item.result_retirement) && Boolean(item.result_id) && Boolean(item.result_content?.trim()) &&
-    Boolean(item.project_id && projectIds.has(item.project_id)))
-    .sort((a, b) => (a.result_committed_at ?? a.completed_at ?? a.updated_at)
-      .localeCompare(b.result_committed_at ?? b.completed_at ?? b.updated_at) || a.job_id.localeCompare(b.job_id)).at(-1);
+    (options.includeRetired || !item.result_retirement) && Boolean(item.result_id) && Boolean(item.project_id && projectIds.has(item.project_id)))
+    .sort((a, b) => (b.result_committed_at ?? b.completed_at ?? b.updated_at)
+      .localeCompare(a.result_committed_at ?? a.completed_at ?? a.updated_at) || b.job_id.localeCompare(a.job_id))
+    .find(item => Boolean(item.result_content?.trim()));
 }
 
 export function assertL2RestructureCandidate(job: DistillationJob, content: string, evidenceRefs: string[]): void {

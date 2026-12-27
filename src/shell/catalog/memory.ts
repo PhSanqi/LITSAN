@@ -1,12 +1,12 @@
 import { toolName } from "../../brand.mjs";
 import { jsonResult, type ToolDefinition } from "./shared.js";
-import { explainMemoryWhy, hydrateMemoryEvidence, recordMemoryHydration } from "../../memory-hydration.js";
+import { explainMemoryWhy, hydrateMemoryEvidence, recordMemoryHydration, sliceHydratedMemoryForLoad } from "../../memory-hydration.js";
 import { resolveToolScope, resolveExplicitProjectEvidence } from "../../context-router.js";
 import { explainRetrievalDecisionTrace } from "../../retrieval-trace.js";
 import { executeUserAuthorizedMemory, planUserAuthorizedMemory } from "../../user-authorized-memory.js";
 import type { ContextRouterDeps } from "../../context-router.js";
 import type { UserAuthorizedMemoryDeps } from "../../user-authorized-memory.js";
-import { requiredString, optionalString, optionalInteger, type CatalogContext } from "./shared.js";
+import { requiredString, optionalString, optionalInteger, optionalBoolean, type CatalogContext } from "./shared.js";
 import { parseWorkstreamHint, WORKSTREAM_SCHEMA } from "./shared.js";
 import { deriveWorkstreamKey } from "../../core/workstream/binding.js";
 import { isWorkstreamEnabled } from "../../workstream-config.js";
@@ -24,12 +24,17 @@ export function memoryTools(deps: MemoryToolDeps): ToolDefinition[] {
   const { runtime, context: { stateRoot } } = deps;
   tools.push({
     name: toolName("memory"),
-    description: "Progressive-disclosure 记忆读取、Retrieval Trace 解释与 L3/L4 治理。action=load 支持 L1/L2/L3/L4 与 Global State exact evidenceRef；action=why 查看证据链；action=retrieval_explain 解释某条 exact evidence 在指定 retrieval trace 中是否进入候选、何处被裁切；action=plan/execute 管理用户明确授权的 L3/L4 替换。",
+    description: "Progressive-disclosure 记忆读取、Retrieval Trace 解释与 L3/L4 治理。action=load 支持 L1/L2/L3/L4 与 Global State exact evidenceRef（可按 section/fact_id 局部加载，超长文档默认截断）；action=why 查证据链；action=retrieval_explain 查裁切；action=plan/execute 管用户授权的 L3/L4 替换。",
     inputSchema: {
       type: "object",
       properties: {
         action: { type: "string", enum: ["load", "why", "retrieval_explain", "plan", "execute"], description: "操作类型：load/why/retrieval_explain/plan/execute" },
         evidence_ref: { type: "string", description: "load/why: litsan_context 返回的 exact evidenceRef" },
+        section: { type: "string", description: "load: 按标题关键词局部加载 L2/L3/L4 章节，避免拉取整篇文档" },
+        fact_id: { type: "string", description: "load: 按 fact_id 局部加载单条原子事实及其所属章节" },
+        max_chars: { type: "integer", minimum: 500, maximum: 200000, description: "load: 返回正文最大字符数上限（超长 L2/L3 默认 24000 安全截断）" },
+        full: { type: "boolean", description: "load: true 时关闭超长文档安全截断并返回全文" },
+        include_metadata: { type: "boolean", description: "load: true 时附带内部 fact_metadata（默认 false 以瘦身）" },
         trace_id: { type: "string", description: "retrieval_explain: litsan_context 返回的 retrievalTrace.trace_id" },
         query: { type: "string", description: "why: 待审查因果或决策背景的具体问题" },
         max_sources: { type: "integer", minimum: 1, maximum: 8, description: "why: 每节最大证据数；默认 4" },
@@ -88,20 +93,29 @@ export function memoryTools(deps: MemoryToolDeps): ToolDefinition[] {
         }
       }
       if (action === "load") {
-        const item = await hydrateMemoryEvidence({
+        const hydrated = await hydrateMemoryEvidence({
           stateRoot,
           accountId: runtime.accountId,
           projects: runtime.projects,
           evidenceRef: requiredString(args.evidence_ref, "evidence_ref")
         });
-        const telemetry = await recordMemoryHydration({ stateRoot, accountId: runtime.accountId, item });
+        const sliced = sliceHydratedMemoryForLoad(hydrated, {
+          section: optionalString(args.section),
+          factId: optionalString(args.fact_id),
+          maxChars: optionalInteger(args.max_chars),
+          full: optionalBoolean(args.full),
+          includeMetadata: optionalBoolean(args.include_metadata)
+        });
+        const telemetry = await recordMemoryHydration({ stateRoot, accountId: runtime.accountId, item: sliced.item });
         return jsonResult({
-          item,
+          item: sliced.item,
+          load_view: sliced.load_view,
           telemetry,
           progressive_disclosure: {
             hydrated: true,
-            estimated_tokens: item.estimated_tokens,
-            source_of_truth: item.revision_id ? "distillation-revision-ledger" : "durable-l1-capture"
+            partial: sliced.load_view.partial,
+            estimated_tokens: sliced.item.estimated_tokens,
+            source_of_truth: hydrated.revision_id ? "distillation-revision-ledger" : "durable-l1-capture"
           }
         });
       }

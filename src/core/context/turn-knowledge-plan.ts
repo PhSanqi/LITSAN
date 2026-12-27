@@ -13,6 +13,9 @@ export interface TurnKnowledgePassage {
   score: number;
   fact_id?: string;
   parent_id?: string;
+  timestamp?: string;
+  canonical_time?: string;
+  superseded?: boolean;
 }
 
 export interface TurnKnowledgeEntry {
@@ -77,6 +80,7 @@ export interface DerivedFactPlanHit {
   series_kind?: "entity_timeline" | "entity_topic" | "supersession";
   series_relation?: "seed" | "neighbor" | "time_window" | "ordered_series";
   series_distance?: number;
+  superseded?: boolean;
   temporal_time?: {
     raw: string;
     precision: "date" | "month" | "year" | "range" | "unknown";
@@ -94,6 +98,7 @@ export interface AdaptiveEvidenceCandidate {
   text: string;
   score: number;
   matched_terms?: string[];
+  timestamp?: string;
 }
 
 export interface TurnKnowledgeEvidenceSufficiency {
@@ -356,7 +361,8 @@ export async function buildTurnKnowledgePlan(input: BuildTurnKnowledgePlanInput)
         evidence_ref: candidate.evidence_ref,
         text: boundText(text, Math.max(policy.maxPassageChars, 1200)),
         matched_terms: [],
-        score: Math.round(Math.max(0, candidate.score) * 100)
+        score: Math.round(Math.max(0, candidate.score) * 100),
+        ...(candidate.timestamp ? { timestamp: candidate.timestamp } : {})
       });
       continue;
     }
@@ -374,7 +380,8 @@ export async function buildTurnKnowledgePlan(input: BuildTurnKnowledgePlanInput)
       passages: [{
         text: boundText(text, Math.max(policy.maxPassageChars, 1200)),
         matched_terms: (candidate.matched_terms ?? []).slice(0, 16),
-        score: Math.max(0, candidate.score) * 100
+        score: Math.max(0, candidate.score) * 100,
+        ...(candidate.timestamp ? { timestamp: candidate.timestamp } : {})
       }]
     });
   }
@@ -841,9 +848,17 @@ function derivedFactHits(item: ContextItem): DerivedFactPlanHit[] {
         ? { series_relation: hit.series_relation }
         : {}),
       ...(typeof hit.series_distance === "number" ? { series_distance: hit.series_distance } : {}),
+      ...(hit.superseded === true ? { superseded: true } : {}),
       ...(validTemporalPlanTime(hit.temporal_time) ? { temporal_time: hit.temporal_time } : {})
     }];
   });
+}
+
+function derivedFactFilteredEmpty(item: ContextItem): boolean {
+  const provenance = item.provenance;
+  if (!provenance || typeof provenance !== "object" || Array.isArray(provenance)) return false;
+  const raw = provenance.derivedFactRetrieval;
+  return Boolean(raw && typeof raw === "object" && !Array.isArray(raw) && (raw as { filtered_empty?: unknown }).filtered_empty === true);
 }
 
 function validTemporalPlanTime(value: unknown): value is NonNullable<DerivedFactPlanHit["temporal_time"]> {
@@ -883,7 +898,9 @@ function memoryEntry(input: {
     ...(input.item.evidenceRef ? { evidence_ref: input.item.evidenceRef } : {}),
     reason: input.reason,
     use: input.use,
-    passages: selectFactMetadataPassages(
+    passages: derivedFactFilteredEmpty(input.item)
+      ? []
+      : (selectFactMetadataPassages(
       input.factMetadata,
       input.queryTerms,
       matchedTerms(input.item),
@@ -900,7 +917,7 @@ function memoryEntry(input: {
         input.maxPassages,
         input.maxPassageChars,
         input.passageWindow
-      )
+      ))
   };
 }
 
@@ -977,6 +994,8 @@ function selectFactMetadataPassages(
       matched_terms: candidate.matched.slice(0, 12),
       fact_id: fact.fact_id,
       parent_id: fact.parent_id,
+      ...(temporalTime?.raw ? { canonical_time: temporalTime.raw } : {}),
+      ...(retrievalHit?.superseded ? { superseded: true } : {}),
       score: candidate.score + 4 +
         (wantsTemporal && temporalTime ? 6 : 0) +
         (wantsState && fact.supersedes ? 8 : 0)

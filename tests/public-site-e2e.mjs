@@ -30,16 +30,19 @@ try {
       assert.ok((await stat(file)).isFile(), `broken public link: ${match[1]} from ${page || "/"}`);
     }
     if (!page) {
-      assert.match(html, /href="\/LITSAN\/docs\/install" data-zh="安装 LITSAN"/);
-      assert.match(html, /EXAMPLE PROJECT/);
-      assert.match(html, /Atlas Demo/);
+      assert.match(html, /id="install"/);
+      assert.match(html, /data-install-body="local-win"/);
+      assert.match(html, /id="d-panel"/);
+      assert.match(html, /data-node="l2"/);
+      assert.match(html, /fictional example/);
+      assert.doesNotMatch(html, /(?:href|src)="\/memhub(?:[\/#"])/);
     }
   }
   for (const image of ["logo-mark.png", "logo-lockup.png"]) {
     const data = await readFile(join(root, "assets", image));
     assert.equal(data.toString("ascii", 1, 4), "PNG");
   }
-  console.log("memhub-public-site-e2e: ok (six public routes, links, synthetic preview, privacy gate)");
+  console.log("memhub-public-site-e2e: ok (six public routes, links, interactive diagram, privacy gate)");
 } finally {
   await rm(root, { recursive: true, force: true });
 }

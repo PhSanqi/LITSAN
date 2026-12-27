@@ -9,6 +9,8 @@ export interface SourceContext {
   principalId?: string;
   connectionId?: string;
   authenticatedAccount?: string;
+  /** Leading product token of the HTTP User-Agent (lower-cased); real values are unverified until observed in provenance.client_agent. */
+  clientAgent?: string;
 }
 
 export interface RequestIdentity {

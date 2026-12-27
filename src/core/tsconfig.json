@@ -10,6 +10,7 @@
       "node"
     ]
   },
+  "exclude": ["context/progressive-demand.ts"],
   "include": [
     "**/*.ts"
   ],

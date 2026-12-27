@@ -208,7 +208,7 @@ export async function recentL1Continuity(input: {
   return turns.reverse();
 }
 
-function stableTurnEventId(accountId: string, continuityId: string, turnId: string): string {
+export function stableTurnEventId(accountId: string, continuityId: string, turnId: string): string {
   return `l1_${createHash("sha256")
     .update([accountId, continuityId, turnId].join("\0"), "utf8")
     .digest("hex")

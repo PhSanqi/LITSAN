@@ -975,6 +975,7 @@ export class RetrievalService {
     constructor(deps) {
         this.deps = deps;
         this.candidatePool = new IndexedCandidatePool(deps);
+        this.queryVectorCache = new Map();
     }
     isMemoryReadyForRetrieval(memory) {
         return this.candidatePool.isMemoryReadyForRetrieval(memory);
@@ -989,9 +990,33 @@ export class RetrievalService {
         const skillProjects = uniq(request.projectIds ?? request.namespace?.projectIds ?? []);
         if (skillProjects.length > 1 && request.layers?.length === 1 && request.layers[0] === "Skill" &&
             request.tags?.includes("artifact:skill")) {
+            // Prune projects that have zero active project-scoped Skill memories so a
+            // 32-project account doesn't run 32 identical vector searches and log rows.
+            let targetProjects = skillProjects;
+            if (typeof this.deps.repos?.memories?.search === "function") {
+                const skillScanLimit = 500;
+                const activeSkills = this.deps.repos.memories.search("", {
+                    userId: context.userId,
+                    memoryLayer: "Skill",
+                    status: ["activated", "resolving"],
+                    ...(request.tags?.length ? { tags: request.tags } : {})
+                }, skillScanLimit);
+                if (activeSkills.length < skillScanLimit) {
+                    const presentProjects = new Set();
+                    for (const skill of activeSkills) {
+                        for (const tag of skill.tags ?? []) {
+                            if (typeof tag === "string" && tag.startsWith("project:")) {
+                                presentProjects.add(tag.slice("project:".length));
+                            }
+                        }
+                    }
+                    const matched = skillProjects.filter((pid) => presentProjects.has(pid));
+                    targetProjects = matched.length > 0 ? matched : [skillProjects[0]];
+                }
+            }
             // One transport search retains the same candidate quota and ranking
-            // for each project as separate project-scoped searches.
-            const responses = await Promise.all(skillProjects.map(projectId => this.search({
+            // for each project with skills as separate project-scoped searches.
+            const responses = await Promise.all(targetProjects.map(projectId => this.search({
                 ...request, accountWide: false, projectIds: undefined,
                 namespace: { ...context.namespace, projectId, accountWide: false, projectIds: undefined }
             })));
@@ -1641,18 +1666,38 @@ export class RetrievalService {
         };
     }
     async queryVector(query) {
-        try {
-            return await this.deps.withTimeout(this.deps.embedder.embedOne(query, "query"), QUERY_VECTOR_TIMEOUT_MS);
+        const model = this.deps.embedder?.config?.model ?? "default";
+        const cacheKey = `${model}\u0000${query}`;
+        const now = Date.now();
+        const cached = this.queryVectorCache.get(cacheKey);
+        if (cached && now - cached.at < 10_000) {
+            return await cached.promise;
         }
-        catch (error) {
-            pipelineLogger.warn("fallback.used", {
-                operation: "retrieval.query_embedding",
-                pipeline: "retrieval.query_vector",
-                fallback: "text_only_retrieval",
-                ...memoryErrorFields(error)
-            });
-            return undefined;
+        const promise = (async () => {
+            try {
+                const vector = await this.deps.withTimeout(this.deps.embedder.embedOne(query, "query"), QUERY_VECTOR_TIMEOUT_MS);
+                if (!Array.isArray(vector) || vector.length === 0) {
+                    if (this.queryVectorCache.get(cacheKey)?.promise === promise) this.queryVectorCache.delete(cacheKey);
+                }
+                return vector;
+            }
+            catch (error) {
+                if (this.queryVectorCache.get(cacheKey)?.promise === promise) this.queryVectorCache.delete(cacheKey);
+                pipelineLogger.warn("fallback.used", {
+                    operation: "retrieval.query_embedding",
+                    pipeline: "retrieval.query_vector",
+                    fallback: "text_only_retrieval",
+                    ...memoryErrorFields(error)
+                });
+                return undefined;
+            }
+        })();
+        this.queryVectorCache.set(cacheKey, { at: now, promise });
+        if (this.queryVectorCache.size > 64) {
+            const oldestKey = this.queryVectorCache.keys().next().value;
+            if (oldestKey !== undefined) this.queryVectorCache.delete(oldestKey);
         }
+        return await promise;
     }
     searchNoRead(request, startedAt) {
         const total = Date.now() - startedAt;

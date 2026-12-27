@@ -1,5 +1,5 @@
 import { listCaptureEvents } from "./capture.js";
-import { listDistillationJobs } from "./distillation-jobs.js";
+import { readDistillationJobsSnapshot } from "./distillation-jobs.js";
 import { validateDistillationEvidenceChain as validateChain } from "./core/lifecycle/distillation-evidence.js";
 import { parseLayerEvidenceRef } from "./core/lifecycle/evidence-refs.js";
 import { resolveCaptureProject } from "./capture-project-resolution.js";
@@ -27,7 +27,7 @@ export async function validateDistillationEvidenceChain(input: OuterEvidenceInpu
   return validateChain({
     ...input,
     kind: input.kind as "l2" | "l3" | "l4" | "skill"
-  }, { listCaptureEvents, listDistillationJobs });
+  }, { listCaptureEvents, listDistillationJobs: readDistillationJobsSnapshot });
 }
 
 async function validateGlobalStateEvidenceChain(input: OuterEvidenceInput): Promise<DistillationEvidenceItem[]> {
@@ -35,7 +35,7 @@ async function validateGlobalStateEvidenceChain(input: OuterEvidenceInput): Prom
   if (input.projectId !== null || input.job.project_id !== null || input.job.scope !== "account") {
     throw new Error("Global State must be account-scoped");
   }
-  const jobs = await listDistillationJobs(input.stateRoot, input.runtime.accountId);
+  const jobs = await readDistillationJobsSnapshot(input.stateRoot, input.runtime.accountId);
   const current = latestCompletedGlobalState(jobs);
   const baseItems = input.job.evidence.filter((item) => item.layer === "GlobalState");
   const turnItems = input.job.evidence.filter((item) => item.layer === "L1");

@@ -33,7 +33,7 @@
     },
     {
       "name": "litsan_turn",
-      "description": "For each relevant user turn, open with user_text and known project. Process offered inline_maintenance, or automatically check litsan_card next with event_id as inline_turn_event if open returned no card. The server sets card count from queue demand; do not self-report busy or skip the check. Submit card answers separately and follow any returned next card until the server stops. Commit normal assistant_text before final response; commit releases leftover leases. Do not invent conversation IDs. Ask on project_resolution. / 每轮自动领取，积压决定数量，首张保底；无需 AI 判断忙闲。",
+      "description": "Open each turn with user_text; commit assistant_text before final (record = open+commit). Route only when sure, picking projects by name/description from litsan_project_list: the project the user named or clearly continues; partner/couple content -> the shared couple project; the user's own admin, purchases, devices, network, tools -> the personal project; one-off trivia -> keep_global=true. Otherwise, or if no such project exists, leave empty; on project_resolution ask once, then assign via its continuity_id. Remote: echo continuity_id; cards only with client_profile.execution=delegate.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -123,7 +123,8 @@
             "maxItems": 200
           },
           "keep_global": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "open/record/assign: true only for casual one-off trivia; never for partner or personal matters."
           },
           "event_id": {
             "type": "string",
@@ -135,7 +136,7 @@
           },
           "continuity_id": {
             "type": "string",
-            "description": "Explicit continuity key; assign binds later turns"
+            "description": "Remote: echo continuity_id from this chat's previous litsan_turn result; never invent. assign binds it."
           },
           "turn_id": {
             "type": "string",
@@ -147,7 +148,7 @@
           },
           "project": {
             "type": "string",
-            "description": "明确 canonical project；与 workspace_project 冲突时拒绝"
+            "description": "Only if the user named it or the chat clearly continues one known project; never guess. 冲突时拒绝"
           },
           "workspace_project": {
             "type": "string",
@@ -216,7 +217,8 @@
                   "inline",
                   "delegate",
                   "background"
-                ]
+                ],
+                "description": "delegate on litsan_turn = cards go to an isolated subagent; remote clients get cards only then."
               },
               "max_card_tokens": {
                 "type": "integer",
@@ -250,9 +252,14 @@
               }
             }
           },
+          "turn_summary": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "Optional, record/commit: 1-2 sentences on what this turn did; a self-report, never evidence."
+          },
           "inline_maintenance": {
             "type": "boolean",
-            "description": "quiet mode offers a queue-selected card on open; false defers to the same-turn next check; true opts in visible mode."
+            "description": "quiet: auto-offer on open/record/commit; false suppresses auto-offer; true opts in visible mode."
           },
           "maintenance_answer": {
             "type": "object",
@@ -274,7 +281,7 @@
     },
     {
       "name": "litsan_context",
-      "description": "读取相关记忆后，普通用户回合调用 litsan_turn open 和 commit；quiet 模式可在该回合处理一张独立维护卡。conversation_id 不参与项目选择；不猜测项目，project/workspace 冲突时拒绝，透传 evidenceRef；出现 clarification 时询问用户后调用 litsan_turn action=assign。 / For a relevant user turn, follow with litsan_turn open and commit; quiet mode can provide one separate bounded maintenance card.",
+      "description": "按需检索记忆：只在先前的决定、约定、历史或原因对当前任务有帮助时调用，不必每轮调用。默认 detail=index 返回紧凑目录（标题、命中事实、evidenceRef），再用 litsan_memory action=load 加载需要的条目；brief/full 返回打包正文。conversation_id 不参与项目选择；不猜测项目，project/workspace 冲突时拒绝；出现 clarification 时询问用户后调用 litsan_turn action=assign。 / On demand: call only when past decisions, conventions or history would help. Default detail=index returns a compact index; load entries with litsan_memory action=load.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -285,10 +292,11 @@
           "detail": {
             "type": "string",
             "enum": [
+              "index",
               "brief",
               "full"
             ],
-            "description": "输出模式：brief（默认，精简瘦身）或 full（完整模式）"
+            "description": "输出模式：index（默认，紧凑目录）、brief（打包正文）或 full（含诊断）"
           },
           "max_content_bytes": {
             "type": "integer",
@@ -367,6 +375,12 @@
             "type": "boolean",
             "description": "是否启用跨项目可复用 Skill 召回；默认 true"
           },
+          "since_days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3650,
+            "description": "可选时间窗口：仅召回最近 N 天内的时间线事实与近期对话"
+          },
           "limit": {
             "type": "integer",
             "minimum": 1,
@@ -382,7 +396,7 @@
     },
     {
       "name": "litsan_memory",
-      "description": "Progressive-disclosure 记忆读取、Retrieval Trace 解释与 L3/L4 治理。action=load 支持 L1/L2/L3/L4 与 Global State exact evidenceRef；action=why 查看证据链；action=retrieval_explain 解释某条 exact evidence 在指定 retrieval trace 中是否进入候选、何处被裁切；action=plan/execute 管理用户明确授权的 L3/L4 替换。",
+      "description": "Progressive-disclosure 记忆读取、Retrieval Trace 解释与 L3/L4 治理。action=load 支持 L1/L2/L3/L4 与 Global State exact evidenceRef（可按 section/fact_id 局部加载，超长文档默认截断）；action=why 查证据链；action=retrieval_explain 查裁切；action=plan/execute 管用户授权的 L3/L4 替换。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -400,6 +414,28 @@
           "evidence_ref": {
             "type": "string",
             "description": "load/why: litsan_context 返回的 exact evidenceRef"
+          },
+          "section": {
+            "type": "string",
+            "description": "load: 按标题关键词局部加载 L2/L3/L4 章节，避免拉取整篇文档"
+          },
+          "fact_id": {
+            "type": "string",
+            "description": "load: 按 fact_id 局部加载单条原子事实及其所属章节"
+          },
+          "max_chars": {
+            "type": "integer",
+            "minimum": 500,
+            "maximum": 200000,
+            "description": "load: 返回正文最大字符数上限（超长 L2/L3 默认 24000 安全截断）"
+          },
+          "full": {
+            "type": "boolean",
+            "description": "load: true 时关闭超长文档安全截断并返回全文"
+          },
+          "include_metadata": {
+            "type": "boolean",
+            "description": "load: true 时附带内部 fact_metadata（默认 false 以瘦身）"
           },
           "trace_id": {
             "type": "string",
@@ -1218,7 +1254,7 @@
     },
     {
       "name": "litsan_card",
-      "description": "Each open user turn: next + inline_turn_event. Server picks 1-3 cards by queue demand, first eligible card reserved. Use returned input; inline_load only if absent. Submit evidence-based answers at once with the same card/lease/turn IDs; follow inline_maintenance until none or error. Keep it out of the user answer. / 服务器按积压分配，首张保底；AI 只做蒸馏。",
+      "description": "Process inline_maintenance in an isolated subagent; next with inline_turn_event claims explicitly (count up to 5 for a batch). Submit with the same card/lease/turn IDs, or submissions[] for a batch; follow returned cards until stopped. Re-asking returns held cards compact; inline_load refetches input. / 卡片在隔离子代理中处理；AI只蒸馏。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1243,9 +1279,42 @@
             "type": "object",
             "additionalProperties": true
           },
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5,
+            "description": "next with inline_turn_event: claim up to this many cards at once; returns cards[] plus shared fields."
+          },
+          "submissions": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 5,
+            "description": "submit several: [{card_id, lease_token, answer}]; each gets its own result.",
+            "items": {
+              "type": "object",
+              "required": [
+                "card_id",
+                "lease_token",
+                "answer"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "card_id": {
+                  "type": "string"
+                },
+                "lease_token": {
+                  "type": "string"
+                },
+                "answer": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
           "inline_turn_event": {
             "type": "string",
-            "description": "L1 event that owns an in-turn card lease; with next, restricts the claim to this open turn."
+            "description": "L1 event that owns an in-turn card lease; next claims for this turn, release frees this turn's lease."
           },
           "project": {
             "type": "string"
@@ -1263,7 +1332,8 @@
                   "inline",
                   "delegate",
                   "background"
-                ]
+                ],
+                "description": "delegate on litsan_turn = cards go to an isolated subagent; remote clients get cards only then."
               },
               "max_card_tokens": {
                 "type": "integer",
@@ -1309,6 +1379,30 @@
                 "timeline_digest"
               ]
             }
+          },
+          "lane": {
+            "type": "string",
+            "enum": [
+              "all",
+              "hot",
+              "debt"
+            ],
+            "description": "Queue lane filter: hot (recent window), debt (older backlog), or all."
+          },
+          "hot_window_days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 365,
+            "description": "Age cutoff in days separating hot from debt (default 14)."
+          },
+          "order": {
+            "type": "string",
+            "enum": [
+              "default",
+              "hot_first",
+              "oldest"
+            ],
+            "description": "Card selection order; hot lane defaults to hot_first."
           },
           "lease_seconds": {
             "type": "integer",
@@ -1887,6 +1981,22 @@
               "leased": 0,
               "accepted_today": 0,
               "rejected_today": 0
+            }
+          },
+          "lanes": {
+            "hot_window_days": 14,
+            "hot": {
+              "pending": 0,
+              "l2_chunk_pending": 0,
+              "leased": 0,
+              "unmaterialized_l2_jobs": 0
+            },
+            "debt": {
+              "pending": 0,
+              "l2_chunk_pending": 0,
+              "arch_pending": 0,
+              "leased": 0,
+              "unmaterialized_l2_jobs": 0
             }
           },
           "oldest_pending_age_h": 0,

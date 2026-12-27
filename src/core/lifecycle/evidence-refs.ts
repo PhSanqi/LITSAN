@@ -1,6 +1,7 @@
 import type { DistillationJob } from "../../contracts/distillation.js";
+import type { DistillationJobView } from "../ports/distillation.js";
 
-export function distillationResultTimestamp(job: DistillationJob): string | undefined {
+export function distillationResultTimestamp(job: Pick<DistillationJob, "result_committed_at" | "completed_at">): string | undefined {
   if (job.result_committed_at && Number.isFinite(Date.parse(job.result_committed_at))) {
     return job.result_committed_at;
   }
@@ -10,26 +11,30 @@ export function distillationResultTimestamp(job: DistillationJob): string | unde
 }
 
 export function completedRevisionCandidates(
-  jobs: DistillationJob[],
+  jobs: readonly DistillationJobView[],
   expectedPrefix: "l2" | "l3",
   projectStorageIds: Set<string> | null
 ): string[] {
-  return jobs
+  const candidates = jobs
     .filter((job) =>
       job.status === "completed" &&
       job.target === expectedPrefix &&
       job.result_kind === expectedPrefix &&
       Boolean(job.result_id?.trim()) &&
-      Boolean(job.result_content?.trim()) &&
       Boolean(distillationResultTimestamp(job)) &&
       (!projectStorageIds || Boolean(job.project_id && projectStorageIds.has(job.project_id)))
     )
     .sort((a, b) =>
       (distillationResultTimestamp(b) ?? "").localeCompare(distillationResultTimestamp(a) ?? "") ||
       b.job_id.localeCompare(a.job_id)
-    )
-    .slice(0, 5)
-    .map((job) => `${expectedPrefix}:${job.result_id}:${job.job_id}`);
+    );
+  const refs: string[] = [];
+  for (const job of candidates) {
+    if (!job.result_content?.trim()) continue;
+    refs.push(`${expectedPrefix}:${job.result_id}:${job.job_id}`);
+    if (refs.length >= 5) break;
+  }
+  return refs;
 }
 
 export function exactEvidenceRefError(input: {

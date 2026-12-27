@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test, before, after } from 'node:test';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, stat, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -119,18 +119,39 @@ test('Claude user opens once, injects event id, commits final text and compact t
     for (const file of await readdir(f.home)) assert.equal((await stat(join(f.home, file))).mode & 0o777, 0o600);
   }
 });
-test('Claude hook exposes a leased card route without embedding evidence', async () => {
+test('Claude hook points to on-demand memory once per session and pushes no maintenance card', async () => {
   const f = await setup(), path = await transcript(f, 'Inline task');
-  const result = await invoke(f, ['hook', 'claude', 'UserPromptSubmit'], payload(f, { prompt: 'Inline task', transcript_path: path }));
+  const first = JSON.parse((await invoke(f, ['hook', 'claude', 'UserPromptSubmit'], payload(f, { prompt: 'Inline task', transcript_path: path }))).stdout).hookSpecificOutput.additionalContext;
+  assert.match(first, /recorder active/); assert.match(first, /not preloaded/); assert.match(first, /project=test-project/);
+  assert.match(first, /litsan_context/); assert.match(first, /do not call litsan_card/);
+  assert.doesNotMatch(first, /card --json-args/); assert.doesNotMatch(first, /automatically check maintenance/);
+  assert.ok(!first.includes('PRIVATE EVIDENCE'));
+  assert.equal(requests.at(-1).args.inline_maintenance, false);
+  await invoke(f, ['hook', 'claude', 'Stop'], payload(f));
+  const second = JSON.parse((await invoke(f, ['hook', 'claude', 'UserPromptSubmit'], payload(f, { prompt: 'Next task', transcript_path: path }))).stdout).hookSpecificOutput.additionalContext;
+  assert.match(second, /recorder active/); assert.doesNotMatch(second, /not preloaded/); assert.ok(second.length < 260);
+  await invoke(f, ['hook', 'claude', 'Stop'], payload(f));
+});
+test('LITSAN_INLINE_CARDS=1 restores the in-turn card route without embedding evidence', async () => {
+  const f = await setup(), path = await transcript(f, 'Inline task');
+  const result = await invoke(f, ['hook', 'claude', 'UserPromptSubmit'], payload(f, { prompt: 'Inline task', transcript_path: path }), { LITSAN_INLINE_CARDS: '1' });
   const context = JSON.parse(result.stdout).hookSpecificOutput.additionalContext;
   const route = JSON.parse(context.match(/litsan card --json-args '([^']+)'/)[1]);
   assert.equal(route.action, 'next'); assert.ok(route.inline_turn_event); assert.equal(route.card_id, undefined);
-  assert.ok(context.includes('For each ordinary user turn')); assert.match(context, /only if input is absent/); assert.ok(context.includes('submit the evidence-bound answer immediately'));
+  assert.match(context, /For each ordinary user turn, automatically check maintenance/); assert.match(context, /only if input is absent/);
+  assert.doesNotMatch(context, /not preloaded/);
   assert.equal(requests.at(-1).args.inline_maintenance, false);
-  assert.match(context, /For each ordinary user turn, automatically check maintenance/);
-  assert.ok(!context.includes('if suitable'));
   assert.ok(!context.includes('PRIVATE EVIDENCE'));
-  await invoke(f, ['hook', 'claude', 'Stop'], payload(f));
+  await invoke(f, ['hook', 'claude', 'Stop'], payload(f), { LITSAN_INLINE_CARDS: '1' });
+});
+test('LITSAN_RECORDER=off records nothing and prints nothing', async () => {
+  const f = await setup(), path = await transcript(f, 'Headless card'), before = requests.length;
+  const off = { LITSAN_RECORDER: 'off' };
+  const opened = await invoke(f, ['hook', 'claude', 'UserPromptSubmit'], payload(f, { prompt: 'Headless card', transcript_path: path }), off);
+  assert.equal(opened.exit, 0); assert.equal(opened.stdout, '');
+  await invoke(f, ['hook', 'claude', 'Stop'], payload(f), off);
+  await invoke(f, ['hook', 'codex-inline', 'UserPromptSubmit'], { session_id: 'h', turn_id: 't', cwd: f.cwd, prompt: 'Headless card' }, off);
+  assert.equal(requests.length, before);
 });
 test('inline hook route rejects unsafe or incomplete identifiers', () => {
   assert.match(inlineCardContext('l1_test'), /next/);
@@ -247,7 +268,7 @@ test('Codex inline hooks provide only a task pointer and commit the real final a
   const opened = await invoke(f, ['hook', 'codex-inline', 'UserPromptSubmit'], start);
   assert.equal(opened.exit, 0);
   const context = JSON.parse(opened.stdout).hookSpecificOutput.additionalContext;
-  assert.match(context, /next/); assert.doesNotMatch(context, /card-1/);
+  assert.match(context, /not preloaded/); assert.doesNotMatch(context, /card-1/); assert.doesNotMatch(context, /card --json-args/);
   assert.doesNotMatch(context, /PRIVATE EVIDENCE/);
   assert.equal(requests.at(-1).args.inline_maintenance, false);
   const stopped = await invoke(f, ['hook', 'codex-inline', 'Stop'],
@@ -323,7 +344,7 @@ test('portable guidance emits the documented host-specific envelopes without acq
     const body = JSON.parse(result.stdout);
     const text = host === 'gemini' ? body.hookSpecificOutput.additionalContext : host === 'cursor' ? body.additional_context : body.additionalContext;
     if (host === 'gemini') assert.equal(body.hookSpecificOutput.hookEventName, 'BeforeAgent');
-    assert.match(text, /next/); assert.match(text, /inline_maintenance=false/);
+    assert.match(text, /not preloaded/); assert.match(text, /do not call litsan_card/); assert.match(text, /inline_maintenance=false/);
   }
   assert.equal(requests.length, before);
   await assert.rejects(readdir(f.home), { code: 'ENOENT' });
@@ -355,10 +376,21 @@ test('reverse transcript scanning ignores older turns and handles multibyte chun
   const summary = await transcriptSummary(path, recorder);
   assert.equal(summary.assistant_text, '你'.repeat(30_000)); assert.equal(summary.sideEffects, false); assert.equal(summary.tool_summary, 'Read: 1');
 });
-test('git hints identify this linked worktree and never inspect outside the given repository', async () => {
-  const hint = await workstreamHint(repository);
-  assert.ok(hint?.git_branch); assert.ok(hint?.git_default_branch); assert.equal(hint.worktree, repository);
-  assert.equal((await workstreamHint(root))?.worktree, repository);
+test('git hints distinguish a main checkout, linked worktree and non-repository', async () => {
+  const main = join(root, 'git-main'), linked = join(root, 'git-linked');
+  await mkdir(main);
+  const git = (...args) => execFileSync('git', ['-C', main, ...args], { stdio: 'pipe' });
+  git('init', '-b', 'main');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'fixture');
+  git('worktree', 'add', '-b', 'litsan-fixture', linked);
+  assert.equal((await workstreamHint(main))?.worktree, undefined);
+  const hint = await workstreamHint(linked);
+  assert.equal(hint?.git_branch, 'litsan-fixture'); assert.equal(hint?.git_default_branch, 'main'); assert.equal(hint?.worktree, linked);
+  const nested = join(linked, 'nested'); await mkdir(nested);
+  assert.equal((await workstreamHint(nested))?.worktree, linked);
+  const outside = join(root, 'not-a-repository'); await mkdir(outside);
+  await writeFile(join(outside, '.git'), 'gitdir: missing-repository\n');
+  assert.equal(await workstreamHint(outside), undefined);
 });
 test('programmatic recorder dispatch works with injected I/O', async () => {
   let stdout = '', stderr = '';

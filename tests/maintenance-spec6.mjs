@@ -367,7 +367,7 @@ for (const correction of [true, false]) test(`inline L2 format correction is bou
   const held = (await readMaintenanceStore(f.stateRoot, "acct")).cards.find(c => c.card_id === card.card_id);
   assert.equal(held.status, "leased"); assert.equal(held.lease.until, card.lease_until);
   const second = await submitCard({ ...args, answer: correction ? good : bad });
-  assert.equal(second.ok, correction); assert.equal(second.retryable, undefined);
+  assert.equal(second.ok, correction); assert.equal(second.retryable, correction ? undefined : false, "a second format failure on the same lease is not retryable");
   const final = (await readMaintenanceStore(f.stateRoot, "acct")).cards.find(c => c.card_id === card.card_id);
   assert.equal(final.status, correction ? "accepted" : "pending"); assert.equal(final.lease, undefined);
 });
@@ -388,4 +388,163 @@ test("dry backlog is account/project scoped and does not retire stale cards", as
   assert.equal(result.l2_backlog.parent_jobs, 1); assert.equal(result.split_jobs.open, 1);
   assert.deepEqual(result.l2_backlog.projects.map(row => row.project), ["alpha"]);
   assert.deepEqual(await readMaintenanceStore(f.stateRoot, "acct"), before);
+});
+
+// 2026-11-22: lossless repairs, one format retry per lease, content checks stay hard.
+const { validateL2ChunkAnswer } = await import("../dist/core/maintenance/answers.js");
+const { submitCard: submitRawCard } = await import("../dist/maintenance-control.js");
+const { readMaintenanceLog } = await import("../dist/maintenance-store.js");
+const qItems = [
+  { ref: "l1:qa", kind: "turn", layer: "L1", timestamp: "2026-11-20T00:00:00Z", project_id: "alpha", user_text: "Please ship the queue flag today.", assistant_text: "Shipped the queue flag; the docs update is still pending." },
+  { ref: "l1:qb", kind: "turn", layer: "L1", timestamp: "2026-11-20T01:00:00Z", project_id: "alpha", user_text: "Rename it to cadence.", assistant_text: "Renamed the flag to cadence." }];
+const qCard = (input = {}) => ({ card_id: "q1", key: "q1", kind: "l2_chunk", account_id: "acct", project_id: "alpha", status: "pending", attempts: 0, rejections: 0,
+  created_at: "2026-11-20T00:00:00Z", updated_at: "2026-11-20T00:00:00Z", est_tokens: 100, instructions: L2_INSTRUCTIONS, fingerprint: "q", allowed_refs: ["l1:qa", "l1:qb"], answer_schema: {},
+  input: { items: qItems, quality: "facts-v1", stage: "extract", ...input } });
+const qFact = (ref, extra = {}) => ({ ref, field: "user_text", quote: qItems.find(i => i.ref === ref).user_text, state: "decision", disposition: "kept", events: [0], ...extra });
+const qEvent = (refs, body_en, extra = {}) => ({ date: "2026-11-20", title_en: "Queue flag shipped and renamed", title_zh: "队列开关上线并改名", body_en, body_zh: "队列开关已上线并改名为 cadence。", evidence_refs: refs, ...extra });
+const twoLines = "Atomic fact: The queue flag shipped. | Evidence: l1:qa\nAtomic fact: It was renamed to cadence. | Evidence: l1:qb";
+test("lossless repairs give exactly the accepted answer of a hand-fixed one", () => {
+  const card = qCard();
+  const cases = [
+    { name: "inline evidence ref missing from evidence_refs", broken: { events: [qEvent(["l1:qa"], twoLines)], facts: [qFact("l1:qa"), qFact("l1:qb")] },
+      repairs: [{ rule: "event_ref_from_inline_evidence", event: 0, ref: "l1:qb" }] },
+    { name: "kept fact ref missing from its mapped event", broken: { events: [qEvent(["l1:qa"], "Atomic fact: The queue flag shipped and was renamed to cadence. | Evidence: l1:qa")], facts: [qFact("l1:qa"), qFact("l1:qb")] },
+      repairs: [{ rule: "event_ref_from_kept_fact", event: 0, ref: "l1:qb" }] }];
+  for (const c of cases) {
+    const fixed = structuredClone(c.broken); fixed.events[0].evidence_refs = ["l1:qa", "l1:qb"];
+    const repaired = validateL2ChunkAnswer(card, c.broken), manual = validateL2ChunkAnswer(card, fixed);
+    assert.equal(manual.ok, true, c.name); assert.equal(manual.repairs, undefined, c.name);
+    assert.equal(repaired.ok, true, `${c.name}: ${repaired.detail}`);
+    assert.deepEqual(repaired.normalized, manual.normalized, c.name);
+    assert.deepEqual(repaired.repairs, c.repairs, c.name);
+    assert.deepEqual(c.broken.events[0].evidence_refs, ["l1:qa"], "the submitted answer object is not mutated");
+  }
+  // A ref outside allowed_refs is never added.
+  const foreign = validateL2ChunkAnswer(card, { events: [qEvent(["l1:qa"], "Atomic fact: Shipped. | Evidence: l1:zz")], facts: [qFact("l1:qa"), qFact("l1:qb", { disposition: "deferred", events: [], reason: "Later." })] });
+  assert.equal(foreign.ok, false); assert.equal(foreign.code, "ref_not_allowed"); assert.equal(foreign.fixable, undefined);
+});
+test("format and length problems are fixable with a precise detail; content problems are not", () => {
+  const card = qCard(), good = { events: [qEvent(["l1:qa", "l1:qb"], twoLines)], facts: [qFact("l1:qa"), qFact("l1:qb")] };
+  assert.equal(validateCardAnswer(card, good).ok, true);
+  const variant = mutate => { const a = structuredClone(good); mutate(a); return a; };
+  const fixable = [
+    ["field_too_long", variant(a => { a.events[0].body_zh = "长".repeat(1202); }), /events\[0\]\.body_zh must contain 1-1200 characters \(received 1202\)/],
+    ["answer_too_long", variant(a => { a.facts[0].reason = undefined; a.padding = "x".repeat(8100); }), /at most 8000 characters as JSON \(received \d+\)/],
+    ["answer_shape", variant(a => { a.events = [a.events[0], a.events[0], a.events[0], a.events[0]]; }), /received 4 events/],
+    ["event_fields", variant(a => { a.events[0].note = "extra"; }), /events\[0\] has unknown event fields: note/],
+    ["continues_unknown", variant(a => { a.events[0].continues = "2026-01-01 missing"; }), /events\[0\]\.continues must name a prior_events key/],
+    ["date_invalid", variant(a => { a.events[0].date = "2026-02-30"; }), /events\[0\]\.date/],
+    ["bilingual_missing", variant(a => { a.events[0].body_zh = ""; }), /missing: body_zh/],
+    ["multi_source_attribution", variant(a => { a.events[0].body_en = "The queue flag shipped and was renamed."; }), /line 1 is not/],
+    ["source_uncovered", variant(a => { a.facts = [a.facts[0]]; a.events[0].evidence_refs = ["l1:qa"]; a.events[0].body_en = "Atomic fact: The queue flag shipped. | Evidence: l1:qa"; }), /missing: l1:qb/],
+    ["kept_fact_unmapped", variant(a => { a.facts[1].events = []; }), /facts\[1\] is kept but maps to no event/],
+    // r3: an unrepairable non-verbatim quote gets one retry, naming every failing fact (it is still never accepted).
+    ["quote_not_verbatim", variant(a => { a.facts[0].quote = "Please ship the queue flag tomorrow."; }), /facts\[0\] l1:qa user_text/]];
+  for (const [rule, answer, detail] of fixable) {
+    const result = validateCardAnswer(card, answer);
+    assert.equal(result.ok, false, rule); assert.equal(result.rule, rule, `${rule}: ${result.detail}`); assert.equal(result.fixable, true, rule); assert.match(result.detail, detail);
+  }
+  const review = qCard({ stage: "review", candidate: { events: good.events, facts: good.facts } });
+  const hard = [
+    ["decision_not_user", card, variant(a => { a.facts.push({ ref: "l1:qb", field: "assistant_text", quote: "Renamed the flag to cadence.", state: "decision", disposition: "kept", events: [0] }); })],
+    ["decision_dropped", card, variant(a => { a.facts[1] = { ...a.facts[1], disposition: "transient", events: [], reason: "Minor." }; })],
+    ["duplicate_not_reviewed", card, variant(a => { a.facts[1] = { ...a.facts[1], disposition: "duplicate", events: [], reason: "Seen before." }; })],
+    ["fact_disappeared", review, variant(a => { a.facts[1] = { ...a.facts[1], quote: "Rename it" }; })],
+    ["event_ref_not_allowed", card, variant(a => { a.events[0].evidence_refs = ["l1:qa", "l1:zz"]; })]];
+  for (const [rule, target, answer] of hard) {
+    const result = validateCardAnswer(target, answer);
+    assert.equal(result.ok, false, rule); assert.equal(result.rule, rule, `${rule}: ${result.detail}`); assert.notEqual(result.fixable, true, rule);
+  }
+  assert.notEqual(validateCardAnswer(card, good, { contaminated: true }).fixable, true);
+  assert.notEqual(validateCardAnswer(card, good, { accountId: "other" }).fixable, true);
+});
+const retryCases = [
+  ["answer_too_long", (card, good) => ({ ...good, events: [{ ...good.events[0], body_en: "Atomic fact: Confirmed change. | Evidence: " + card.allowed_refs[0] }], padding: "x".repeat(8100) })],
+  ["event_fields", (card, good) => ({ ...good, events: [{ ...good.events[0], note: "extra" }] })],
+  ["continues_unknown", (card, good) => ({ ...good, events: [{ ...good.events[0], continues: "2026-01-01 nowhere" }] })],
+  ["source_uncovered", (card, good) => ({ ...good, facts: good.facts.slice(0, 1) })]];
+for (const [rule, broken] of retryCases) test(`a ${rule} rejection keeps the lease for one retry and the corrected answer is accepted`, async t => {
+  const f = await fixture(t, [job(`retry-${rule}`, 100, 2)]); await ensureCards(f.deps);
+  const owner = `memhub-in-turn:retry-${rule}`;
+  const { card } = await nextCard({ ...f.deps, harness: owner, kinds: ["l2_chunk"], inlineL2MaxTokens: 3000, inlineBranchId: "main" });
+  assert.ok(card);
+  const stored = (await readMaintenanceStore(f.stateRoot, "acct")).cards.find(c => c.card_id === card.card_id);
+  const good = withFacts(stored, { events: [event(card.allowed_refs[0])] });
+  const args = { ...f.deps, harness: owner, project: "alpha", inlineTurnId: `retry-${rule}`, inlineBranchId: "main", cardId: card.card_id, leaseToken: card.lease_token };
+  const first = await submitRawCard({ ...args, answer: broken(card, good) });
+  assert.equal(first.ok, false); assert.equal(first.rule, rule, first.detail); assert.equal(first.retryable, true); assert.equal(first.lease_retained, true);
+  const held = (await readMaintenanceStore(f.stateRoot, "acct")).cards.find(c => c.card_id === card.card_id);
+  assert.equal(held.status, "leased"); assert.equal(held.lease.until, card.lease_until, "the retry never extends the lease");
+  const logged = (await readMaintenanceLog(f.stateRoot, "acct")).find(e => e.card_id === card.card_id && e.outcome === "rejected");
+  assert.equal(logged.reason_code, first.code); assert.equal(logged.rule, rule); assert.equal(logged.retryable, true);
+  const second = await submitRawCard({ ...args, answer: good });
+  assert.equal(second.ok, true, second.detail);
+});
+test("content rejections drop the lease, and the format retry is once per lease but renews with the next turn", async t => {
+  const f = await fixture(t, [job("retry-budget", 100, 1)]); await ensureCards(f.deps);
+  const claim = async owner => (await nextCard({ ...f.deps, harness: owner, kinds: ["l2_chunk"], inlineL2MaxTokens: 3000, inlineBranchId: "main" })).card;
+  const submitAs = (owner, card, answer) => submitRawCard({ ...f.deps, harness: owner, project: "alpha", inlineTurnId: owner.slice("memhub-in-turn:".length),
+    inlineBranchId: "main", cardId: card.card_id, leaseToken: card.lease_token, answer });
+  const card1 = await claim("memhub-in-turn:turn-1");
+  const stored = (await readMaintenanceStore(f.stateRoot, "acct")).cards.find(c => c.card_id === card1.card_id);
+  const good = withFacts(stored, { events: [event(card1.allowed_refs[0])] });
+  const content = await submitAs("memhub-in-turn:turn-1", card1, { ...good, facts: good.facts.map(x => ({ ...x, disposition: "duplicate", events: [], reason: "Seen before." })) });
+  assert.equal(content.ok, false); assert.equal(content.rule, "duplicate_not_reviewed"); assert.equal(content.retryable, false); assert.equal(content.lease_retained, undefined);
+  assert.equal((await readMaintenanceStore(f.stateRoot, "acct")).cards.find(c => c.card_id === card1.card_id).status, "pending");
+  const tooLong = { ...good, events: [{ ...good.events[0], body_en: "x".repeat(1201) }] };
+  const card2 = await claim("memhub-in-turn:turn-2");
+  assert.equal((await submitAs("memhub-in-turn:turn-2", card2, tooLong)).retryable, true);
+  const again = await submitAs("memhub-in-turn:turn-2", card2, tooLong);
+  assert.equal(again.retryable, false, "a second retry on the same card in the same turn is refused");
+  assert.equal((await readMaintenanceStore(f.stateRoot, "acct")).cards.find(c => c.card_id === card2.card_id).status, "pending");
+  const card3 = await claim("memhub-in-turn:turn-3");
+  assert.equal((await submitAs("memhub-in-turn:turn-3", card3, tooLong)).retryable, true, "the next turn gets its own single retry");
+  assert.equal((await submitAs("memhub-in-turn:turn-3", card3, good)).ok, true);
+  const rejected = (await readMaintenanceLog(f.stateRoot, "acct")).filter(e => e.outcome === "rejected");
+  assert.equal(rejected.length, 4); assert.ok(rejected.every(e => typeof e.retryable === "boolean" && e.reason_code && e.rule));
+});
+// 2026-11-23 r3: deterministic quote repair before the verbatim check.
+const { verbatimQuote } = await import("../dist/core/maintenance/answers.js");
+test("quote repair maps style-only differences back to the exact source text and refuses ambiguity", () => {
+  const source = "He said: “Ship it—today”.\nThen   **done** … really";
+  assert.equal(verbatimQuote(source, "He said: \"Ship it-today\"."), "He said: “Ship it—today”.");
+  assert.equal(verbatimQuote(source, "Then **done** ... really"), "Then   **done** … really");
+  assert.equal(verbatimQuote(source, "Then \\*\\*done\\*\\*"), "Then   **done**", "markdown escapes");
+  assert.equal(verbatimQuote("x\ny and x  y", "x y"), undefined, "two normalised matches: no guess");
+  assert.equal(verbatimQuote(source, "Ship it tomorrow"), undefined, "different words are never repaired");
+  const card = qCard();
+  const fixed = { events: [qEvent(["l1:qa", "l1:qb"], twoLines)], facts: [qFact("l1:qa"), qFact("l1:qb")] };
+  const sloppy = structuredClone(fixed); sloppy.facts[0].quote = "Please  ship the\nqueue flag today.";
+  const repaired = validateL2ChunkAnswer(card, sloppy), manual = validateL2ChunkAnswer(card, fixed);
+  assert.equal(repaired.ok, true, repaired.detail); assert.deepEqual(repaired.normalized, manual.normalized);
+  assert.deepEqual(repaired.repairs, [{ rule: "quote_from_source", fact: 0, ref: "l1:qa", field: "user_text" }]);
+  const two = structuredClone(fixed); two.facts[0].quote = "Please ship the queue flag tomorrow."; two.facts[1].quote = "Rename it to something.";
+  const failed = validateL2ChunkAnswer(card, two);
+  assert.equal(failed.ok, false); assert.equal(failed.rule, "quote_not_verbatim"); assert.equal(failed.fixable, true);
+  assert.match(failed.detail, /facts\[0\] l1:qa user_text; facts\[1\] l1:qb user_text/, "every failing fact is listed");
+});
+test("a repaired quote is accepted and logged; an unrepairable one gets one retry, then stays hard", async t => {
+  const f = await fixture(t, [job("quote-repair", 100, 1)]); await ensureCards(f.deps);
+  const owner = "memhub-in-turn:quote-turn";
+  const claim = async who => (await nextCard({ ...f.deps, harness: who, kinds: ["l2_chunk"], inlineL2MaxTokens: 3000, inlineBranchId: "main" })).card;
+  const card = await claim(owner);
+  const stored = (await readMaintenanceStore(f.stateRoot, "acct")).cards.find(c => c.card_id === card.card_id);
+  const good = withFacts(stored, { events: [event(card.allowed_refs[0])] });
+  const args = (who, c) => ({ ...f.deps, harness: who, project: "alpha", inlineTurnId: who.slice("memhub-in-turn:".length), inlineBranchId: "main", cardId: c.card_id, leaseToken: c.lease_token });
+  const unrepairable = { ...good, facts: good.facts.map(x => ({ ...x, quote: "Keep the rejected project change" })) };
+  const first = await submitRawCard({ ...args(owner, card), answer: unrepairable });
+  assert.equal(first.rule, "quote_not_verbatim"); assert.equal(first.retryable, true); assert.equal(first.lease_retained, true);
+  assert.match(first.detail, /facts\[0\] l1:quote-repair-0 user_text/);
+  const second = await submitRawCard({ ...args(owner, card), answer: unrepairable });
+  assert.equal(second.ok, false); assert.equal(second.retryable, false, "a second failure stays hard");
+  const card2 = await claim("memhub-in-turn:quote-turn-2");
+  const sloppy = { ...good, facts: good.facts.map(x => ({ ...x, quote: x.quote.replace(" the ", "  the\n") })) };
+  assert.notEqual(sloppy.facts[0].quote, good.facts[0].quote);
+  const accepted = await submitRawCard({ ...args("memhub-in-turn:quote-turn-2", card2), answer: sloppy });
+  assert.equal(accepted.ok, true, accepted.detail);
+  assert.deepEqual(accepted.repairs, [{ rule: "quote_from_source", fact: 0, ref: card2.allowed_refs[0], field: "user_text" }]);
+  const log = (await readMaintenanceLog(f.stateRoot, "acct")).find(e => e.card_id === card2.card_id && e.outcome === "accepted");
+  assert.deepEqual(log.repairs, accepted.repairs);
+  const result = (await readMaintenanceStore(f.stateRoot, "acct")).cards.find(c => c.card_id === card2.card_id).result;
+  assert.equal(result.facts[0].quote, good.facts[0].quote, "the stored answer carries the exact source text");
 });

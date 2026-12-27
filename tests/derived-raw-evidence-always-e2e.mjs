@@ -80,7 +80,7 @@ try {
   await recordCompletedDistillationRevision({ stateRoot: CONTROL, accountId: ACCOUNT, target: "l2", projectId: PROJECT, resultId: core.id,
     content, committedAt: new Date().toISOString(), coreBody: content, factMetadata: extractDistilledFactMetadata("l2", content), evidence });
   runtime.dispose?.();
-  const query = { query: "What pottery class did Melanie take and what did she make?", project: PROJECT, workspace_project: PROJECT };
+  const query = { query: "What pottery class did Melanie take and what did she make?", project: PROJECT, workspace_project: PROJECT, detail: "brief" };
   const adaptive = (text) => (JSON.parse(text).turnKnowledgePlan?.supporting ?? []).filter((s) => String(s.reason).startsWith("adaptive"));
 
   const withoutFlag = adaptive(await stack.call("litsan_context", query));

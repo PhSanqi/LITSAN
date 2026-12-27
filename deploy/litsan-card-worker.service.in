@@ -1,0 +1,22 @@
+[Unit]
+Description=LITSAN background maintenance card worker (pull-only, headless model)
+After=memhub.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# The worker runs from whichever release memhub.service runs, so a redeploy needs no reinstall.
+Environment=PATH=@USER_BIN@:/usr/local/bin:/usr/bin:/bin
+Environment=LITSAN_BIN=@USER_BIN@/litsan
+Environment=LITSAN_RECORDER=off
+Environment=LITSAN_CARD_WORKER_MAX_CARDS=6
+Environment=LITSAN_CARD_WORKER_MAX_MINUTES=20
+Environment=LITSAN_CARD_WORKER_RUNNER=claude
+Environment=LITSAN_CARD_WORKER_MODEL=sonnet
+# Optional overrides (same variable names), e.g. a different model, runner or pace.
+EnvironmentFile=-%h/.config/litsan/card-worker.env
+ExecStart=/bin/sh -c 'REL=$(systemctl --user show memhub.service -p WorkingDirectory --value); exec "$REL/runtime/node/bin/node" "$REL/scripts/card-worker.mjs"'
+WorkingDirectory=%T
+Nice=10
+TimeoutStartSec=30min
+UMask=0077

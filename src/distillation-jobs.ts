@@ -1,3 +1,6 @@
+import { cloneBatchJobs, freezeJobTree, packLedger, unpackLedger, hasLazyPayload, type ColdLedger } from "./cold-ledger.js";
+import { isDeepStrictEqual } from "node:util";
+import { timed } from "./card-timing.js";
 import { distillationResultTimestamp } from "./core/lifecycle/evidence-refs.js";
 export { distillationResultTimestamp } from "./core/lifecycle/evidence-refs.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -76,17 +79,29 @@ function withFailureClassification(job: DistillationJob): DistillationJob {
     : job;
 }
 
+export type JobView = import("./contracts/maintenance.js").MaintenanceReadonly<DistillationJob>;
+
+/** Match the list ordering and retirement rules, but detach only the selected row. */
+export async function findDistillationJob(root: string, accountId: string, id: string): Promise<DistillationJob | undefined> {
+  if (!accountId) throw new Error("account id required");
+  const row = (await readDistillationJobsSnapshot(root, accountId)).find(job => job.job_id === id);
+  return row ? structuredClone(row) as DistillationJob : undefined;
+}
+
 /** Read-only cached ledger view. Mutation callers use listDistillationJobs (isolated clones). */
 export async function readDistillationJobsSnapshot(stateRoot: string, accountId?: string, includeRetired = false): Promise<import("./contracts/maintenance.js").MaintenanceReadonly<DistillationJob[]>> {
   const path = storePath(stateRoot), signature = await distillationJobsSignature(stateRoot);
   const batch = currentBatch(stateRoot);
   let cached = batch?.store ? batch.snapshot : jobSnapshots.get(path);
   if (!cached || cached.signature !== signature) {
-    const store = batch?.store ? structuredClone(batch.store) : await loadStore(stateRoot);
+    // The shared store is never mutated by writers. Each writer clones the wire
+    // representation first. Sort a separate array to preserve persisted order.
+    const store = batch?.store
+      ? { jobs: batch.cold ? cloneBatchJobs(path,batch.store.jobs) : structuredClone(batch.store.jobs) }
+      : { jobs: (await cachedStore(stateRoot)).store.jobs };
     // Freeze recursively: a snapshot consumer cannot poison another account or a later read.
-    const freeze = (value: unknown): void => { if (value && typeof value === "object") { Object.values(value).forEach(freeze); Object.freeze(value); } };
     store.jobs = store.jobs.map(withFailureClassification).sort((a, b) => b.created_at.localeCompare(a.created_at));
-    freeze(store.jobs);
+    freezeJobTree(store.jobs);
     cached = { signature, jobs: store.jobs };
     if (batch?.store) batch.snapshot = cached;
     else jobSnapshots.set(path, cached);
@@ -178,25 +193,33 @@ export async function retireDistillationMemory(input: {
  * was completed last, not necessarily the job that was created last.
  * Concurrent workers can finish older-created jobs after newer-created jobs.
  */
-export function latestCompletedL3ByProject(jobs: DistillationJob[]): DistillationJob[] {
-  const latest = new Map<string, DistillationJob>();
+export function latestCompletedL3ByProject<T extends JobView>(jobs: readonly T[]): T[] {
+  const byProject = new Map<string, T[]>();
   for (const job of jobs) {
     if (job.status !== "completed" ||
         job.result_kind !== "l3" ||
         !job.project_id ||
         !job.result_id?.trim() ||
-        !job.result_content?.trim() ||
         !job.completed_at ||
         !Number.isFinite(Date.parse(job.completed_at))) continue;
-    const previous = latest.get(job.project_id);
-    if (!previous || compareCompletedRevision(job, previous) > 0) {
-      latest.set(job.project_id, job);
+    let bucket = byProject.get(job.project_id);
+    if (!bucket) {
+      bucket = [];
+      byProject.set(job.project_id, bucket);
     }
+    bucket.push(job);
   }
-  return [...latest.values()].sort((a, b) => a.project_id!.localeCompare(b.project_id!));
+  const latest: T[] = [];
+  for (const [, bucket] of [...byProject.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    // Check newest first so ColdLedger v3 only hydrates the winning revision's payload.
+    bucket.sort((a, b) => compareCompletedRevision(b, a));
+    const winner = bucket.find((job) => Boolean(job.result_content?.trim()));
+    if (winner) latest.push(winner);
+  }
+  return latest;
 }
 
-function compareCompletedRevision(a: DistillationJob, b: DistillationJob): number {
+function compareCompletedRevision(a: JobView, b: JobView): number {
   return distillationResultTimestamp(a)!.localeCompare(distillationResultTimestamp(b)!) ||
     a.created_at.localeCompare(b.created_at) ||
     a.job_id.localeCompare(b.job_id);
@@ -312,10 +335,10 @@ export async function enqueueGlobalStateDistillationJob(input: {
   if (turns.length === 0) throw new Error("Global State distillation requires complete explicit-global L1 turns");
   // Admission and base selection share the ledger lock so disjoint discovery scans cannot fork account state.
   return withMutation(input.stateRoot, async () => {
-    const jobs = await listDistillationJobs(input.stateRoot, input.accountId);
+    const jobs = await readDistillationJobsSnapshot(input.stateRoot, input.accountId);
     const active = jobs.find((job) => job.target === "global_state" &&
       (job.status === "pending" || job.status === "leased"));
-    if (active) return { created: false, job: active };
+    if (active) return { created: false, job: structuredClone(active) as DistillationJob };
     const previous = latestCompletedGlobalState(jobs);
     return enqueueJob({
       stateRoot: input.stateRoot,
@@ -335,6 +358,7 @@ export async function enqueueDerivedDistillationJob(input: {
   dedupHash?: string;
   mergeContent?: string;
   l2Append?: NonNullable<DistillationJob["l2_append"]>;
+  coalescePending?: boolean;
   projectId: string | null;
   evidence: DistillationEvidenceItem[];
   reason?: "manual" | "upstream";
@@ -352,6 +376,7 @@ export async function enqueueDerivedDistillationJob(input: {
     ...(input.dedupHash ? { dedupHash: input.dedupHash } : {}),
     ...(input.mergeContent !== undefined ? { mergeContent: input.mergeContent } : {}),
     ...(input.l2Append ? { l2Append: input.l2Append } : {}),
+    ...(input.coalescePending ? { coalescePending: true } : {}),
     reason: input.reason ?? "upstream"
   });
 }
@@ -833,6 +858,7 @@ async function enqueueJob(input: {
   dedupHash?: string;
   mergeContent?: string;
   l2Append?: NonNullable<DistillationJob["l2_append"]>;
+  coalescePending?: boolean;
 }): Promise<{ created: boolean; job: DistillationJob }> {
   // Agreed with the maintenance queue: an L2 restructure job never belongs to a branch.
   if (input.l2Restructure && input.branchId) throw new Error("restructure_job_not_branch");
@@ -872,8 +898,28 @@ async function enqueueJob(input: {
       if (overlap) return { created: false, job: structuredClone(overlap) };
     }
     const now = new Date().toISOString();
+    const jobId = randomUUID();
+    if (input.coalescePending && (input.target === "l3" || input.target === "l4")) {
+      // Only the latest upstream L3/L4 snapshot needs to stay hot in jobs.json;
+      // older unleased or expired pending jobs for the same target/project are
+      // superseded into completed noop rows so ColdLedger v3 archives their evidence.
+      const nowMs = Date.now();
+      for (const prior of store.jobs) {
+        if (prior.account_id !== input.accountId || prior.target !== input.target || prior.project_id !== input.projectId) continue;
+        const expiredLease = prior.status === "leased" && (!prior.leased_until || Date.parse(prior.leased_until) <= nowMs);
+        if (prior.status !== "pending" && !expiredLease) continue;
+        prior.status = "completed";
+        prior.result_kind = "noop";
+        prior.maintenance_coalesced_into = jobId;
+        prior.completed_at = now;
+        prior.updated_at = now;
+        delete prior.leased_until;
+        delete prior.leased_by;
+        delete prior.lease_token;
+      }
+    }
     const job: DistillationJob = {
-      job_id: randomUUID(),
+      job_id: jobId,
       account_id: input.accountId,
       target: input.target,
       scope: input.projectId ? "project" : "account",
@@ -943,11 +989,47 @@ function storePath(root: string): string {
   return join(resolve(root), "distillation", "jobs.json");
 }
 
-async function loadStore(root: string): Promise<JobStore> {
-  return currentBatch(root)?.store ?? structuredClone((await cachedStore(root)).store);
+// Project from the cached ledger without cloning payloads or exposing mutable references.
+export async function listJobSummaries(root: string, accountId: string) {
+  const store = currentBatch(root)?.store ?? (await cachedStore(root)).store;
+  return store.jobs.filter(job => job.account_id === accountId && !job.result_retirement)
+    .map(withFailureClassification)
+    .map(job => ({
+      job_id: job.job_id,
+      account_id: job.account_id,
+      target: job.target,
+      scope: job.scope,
+      project_id: job.project_id,
+      conversation_id: job.conversation_id,
+      status: job.status,
+      reason: job.reason,
+      created_at: job.created_at,
+      updated_at: job.updated_at,
+      leased_until: job.leased_until,
+      leased_by: job.leased_by,
+      completed_at: job.completed_at,
+      failure: job.failure,
+      failure_kind: job.failure_kind,
+      failed_at: job.failed_at,
+      attempts: job.attempts,
+      branch_id: job.branch_id,
+      result_kind: job.result_kind,
+      result_id: job.result_id,
+      result_committed_at: job.result_committed_at,
+      evidence_hash: job.evidence_hash,
+      evidence_refs: [...job.evidence_refs],
+      evidence_count: job.evidence_refs.length
+    })).sort((a,b) => b.created_at.localeCompare(a.created_at));
 }
 
-interface CachedStore { signature: string; store: JobStore; legacy?: string }
+async function loadStore(root: string): Promise<JobStore> {
+  const batch = currentBatch(root);
+  if (batch?.store) return batch.store;
+  const cached = await cachedStore(root);
+  return cached.wire ? parseStore(unpackLedger(storePath(root), structuredClone(cached.wire), false)) : structuredClone(cached.store);
+}
+
+interface CachedStore { wire?: ColdLedger; signature: string; store: JobStore; legacy?: string }
 const jobStores = new Map<string, CachedStore>();
 async function cachedStore(root: string): Promise<CachedStore> {
   const path = storePath(root);
@@ -965,8 +1047,10 @@ async function cachedStore(root: string): Promise<CachedStore> {
     // Do not label a pre-rename read with the replacement file's signature.
     if (signature !== await distillationJobsSignature(root)) continue;
     jobStoreHooks?.parse?.(path);
-    const raw = JSON.parse(contents), store = parseStore(raw);
-    const next = { signature, store, ...(raw.version === 1 ? { legacy: contents } : {}) };
+    const raw = JSON.parse(contents);
+    const wire: ColdLedger | undefined = raw?.version === 3 ? raw : undefined;
+    const store = parseStore(wire ? unpackLedger(path, structuredClone(wire), false) : raw);
+    const next = { signature, store, wire, ...(raw.version === 1 ? { legacy: contents } : {}) };
     jobStores.set(path, next);
     return next;
   }
@@ -992,10 +1076,10 @@ function parseStore(raw: unknown): JobStore {
         !["pending", "leased", "completed", "failed"].includes(job.status as string) ||
         !["manual", "turn_threshold", "idle", "upstream", "migration"].includes(job.reason as string) ||
         !(job.project_id === null || typeof job.project_id === "string") ||
-        !Array.isArray(job.evidence) || !job.evidence.every((item) =>
-          item && typeof item === "object" && !Array.isArray(item))) throw invalid();
+        (!hasLazyPayload(job) && (!Array.isArray(job.evidence) || !job.evidence.every((item) =>
+          item && typeof item === "object" && !Array.isArray(item))))) throw invalid();
     if (record.version === 1) {
-      if (!job.evidence.every((item) => typeof item.event_id === "string" && item.event_id.trim() &&
+      if (!Array.isArray(job.evidence) || !job.evidence.every((item) => typeof item.event_id === "string" && item.event_id.trim() &&
           typeof item.timestamp === "string")) throw invalid();
       return migrateV1Job(job);
     }
@@ -1003,8 +1087,8 @@ function parseStore(raw: unknown): JobStore {
         !["account", "project"].includes(job.scope as string) ||
         typeof job.evidence_hash !== "string" ||
         !Array.isArray(job.evidence_refs) || !job.evidence_refs.every((ref) => typeof ref === "string") ||
-        !job.evidence.every((item) => typeof item.ref === "string" &&
-          typeof item.timestamp === "string" && ["turn", "memory", "artifact"].includes(item.kind))) throw invalid();
+        (!hasLazyPayload(job) && (!Array.isArray(job.evidence) || !job.evidence.every((item) => typeof item.ref === "string" &&
+          typeof item.timestamp === "string" && ["turn", "memory", "artifact"].includes(item.kind))))) throw invalid();
     return job as unknown as DistillationJob;
   });
   return { version: 2, jobs };
@@ -1072,10 +1156,14 @@ async function saveStore(root: string, store: JobStore): Promise<void> {
 }
 
 async function atomicJson(path: string, value: unknown): Promise<void> {
+  await atomicText(path, JSON.stringify(value, null, 2) + "\n");
+}
+
+async function atomicText(path: string, contents: string): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = `${path}.tmp-${process.pid}-${randomUUID()}`;
   try {
-    await writeFile(temporary, JSON.stringify(value, null, 2) + "\n", { mode: 0o600, flush: true });
+    await writeFile(temporary, contents, { flag: "wx", mode: 0o600, flush: true });
     await rename(temporary, path);
   } catch (error) {
     await unlink(temporary).catch(() => {});
@@ -1087,8 +1175,9 @@ async function withMutation<T>(stateRoot: string, run: () => Promise<T>): Promis
   return withDistillationJobsBatch(stateRoot, async () => {
     const batch = currentBatch(stateRoot)!;
     if (!batch.store) {
-      const cached = await cachedStore(stateRoot);
-      batch.store = structuredClone(cached.store);
+      const cached = await timed("jobs_read", () => cachedStore(stateRoot));
+      batch.cold = Boolean(cached.wire);
+      batch.store = cached.wire ? parseStore(unpackLedger(storePath(stateRoot), structuredClone(cached.wire), false)) : structuredClone(cached.store);
       if (cached.legacy !== undefined) {
         await writeFile(`${storePath(stateRoot)}.v1-backup-${Date.now()}`, cached.legacy, { flag: "wx", mode: 0o600, flush: true });
         batch.dirty = true;
@@ -1099,6 +1188,7 @@ async function withMutation<T>(stateRoot: string, run: () => Promise<T>): Promis
 }
 
 interface JobBatch {
+  cold?: boolean;
   path: string;
   store?: JobStore;
   snapshot?: { signature: string; jobs: DistillationJob[] };
@@ -1135,10 +1225,15 @@ export async function withDistillationJobsBatch<T>(root: string, run: () => Prom
 export async function flushDistillationJobs(root: string): Promise<void> {
   const batch = currentBatch(root);
   if (!batch?.dirty || !batch.store) return;
-  await atomicJson(batch.path, batch.store);
+  const wire = batch.cold ? packLedger(batch.path, batch.store.jobs) : undefined;
+  await timed("jobs_write", () => atomicJson(batch.path, wire ?? batch.store));
   batch.dirty = false; batch.snapshot = undefined;
   jobStoreHooks?.write?.(batch.path);
-  jobStores.set(batch.path, { signature: await distillationJobsSignature(root), store: structuredClone(batch.store) });
+  const signature = await distillationJobsSignature(root);
+  if (wire) {
+    const saved = structuredClone(wire);
+    jobStores.set(batch.path, {signature,wire:saved,store:parseStore(unpackLedger(batch.path, structuredClone(saved),false))});
+  } else jobStores.set(batch.path, { signature, store: structuredClone(batch.store) });
   jobSnapshots.delete(batch.path);
 }
 /** Core/branch merges retain their durable fences and must not hold the ledger lock across I/O. */
@@ -1174,5 +1269,30 @@ export async function mutateMaintenanceJobs<T>(stateRoot: string, accountId: str
     store.jobs = store.jobs.map(job => job.account_id === accountId ? replacements.get(job.job_id) ?? job : job);
     await saveStore(stateRoot, store);
     return result;
+  });
+}
+
+// Offline conversion under the normal writer lock. Old binaries reject v3.
+// Rollback always reconstructs the current ledger, including post-cutover jobs.
+export async function convertLedger(root: string, target: 2 | 3, checkOnly = false) {
+  const path = storePath(root);
+  if (currentBatch(root)) throw Error("cannot convert inside job batch");
+  return withFileMutationLock(path, async () => {
+    const original = await readFile(path,"utf8");
+    const raw = JSON.parse(original);
+    if (![2,3].includes(raw.version) || Object.keys(raw).some(k => !["version","jobs"].includes(k)))
+      throw Error("unsupported ledger format");
+    const source = raw.version;
+    const current = parseStore(source === 3 ? unpackLedger(path,raw,true) : raw);
+    const stats = { from:source, to:target, jobs:current.jobs.length, completed:current.jobs.filter(j=>j.status==="completed").length };
+    if (checkOnly || source === target) return stats;
+    const next = target === 3 ? packLedger(path,current.jobs,true) : current;
+    const roundTrip = parseStore(next.version === 3 ? unpackLedger(path,structuredClone(next),true) : next);
+    if (!isDeepStrictEqual(current,roundTrip)) throw Error("ledger round trip failed");
+    const backup = path+".before-v"+target+"-"+randomUUID();
+    await atomicText(backup, original);
+    await atomicJson(path,next);
+    jobStores.delete(path); jobSnapshots.delete(path);
+    return {...stats,backup};
   });
 }

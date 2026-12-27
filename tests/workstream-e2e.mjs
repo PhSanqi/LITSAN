@@ -18,6 +18,15 @@ import { createTestRoot, isolateTestEnvironment } from './test-isolation.mjs';
 
 const hash = s => createHash('sha256').update(s).digest('hex');
 const l1 = data => data.projectMemory.filter(i => i.provenance?.memoryLayer === 'L1');
+// Dispatch is observed anew on each request, even for the same turn.
+function assertOpenReplay(actual, expected) {
+  const comparable = value => {
+    const { at, ...dispatch } = value.maintenance_dispatch;
+    assert.equal(new Date(at).toISOString(), at);
+    return { ...value, maintenance_dispatch: dispatch };
+  };
+  assert.deepEqual(comparable(actual), comparable(expected));
+}
 const cleanVolatile = data => {
   const copy = structuredClone(data);
   if (copy.retrievalTrace) delete copy.retrievalTrace.trace_id;
@@ -86,7 +95,7 @@ test('flag off matches legacy outputs with hints and writes no branch assignment
   const f = await connect();
   const first = await f.open('off');
   const replay = await f.open('off', { workstream: { git_branch: 'feature/off' }, branch: 'unknown' });
-  assert.deepEqual(replay, first);
+  assertOpenReplay(replay, first);
   assert.equal(Object.hasOwn(first, 'branch'), false);
   assert.deepEqual(cleanVolatile(await f.context({ workstream: { git_branch: 'feature/off' } })), cleanVolatile(await f.context({})));
   assert.deepEqual(await rows(root), []);
@@ -370,7 +379,7 @@ test('malformed workstream is ignored with flag off or unresolved project, rejec
   const malformed = [null, 'bad', [], { git_branch: 7 }, { unknown: 'bad' }, { label: 'x'.repeat(81) }];
   for (const [i, workstream] of malformed.entries()) {
     const baseline = await f.open(`off-invalid-${i}`);
-    assert.deepEqual(await f.open(`off-invalid-${i}`, { workstream }), baseline);
+    assertOpenReplay(await f.open(`off-invalid-${i}`, { workstream }), baseline);
     assert.deepEqual(cleanVolatile(await f.context({ workstream })), cleanVolatile(await f.context({})));
   }
   assert.deepEqual(await rows(root), []);
@@ -395,7 +404,7 @@ for (const unreadable of [false, true]) test(`bad config disables all projects w
   const warnings = [], warn = console.warn;
   console.warn = (...args) => warnings.push(args);
   try {
-    assert.deepEqual(await f.open('bad-config', { workstream: null }), baseline);
+    assertOpenReplay(await f.open('bad-config', { workstream: null }), baseline);
     assert.deepEqual(cleanVolatile(await f.context({ workstream: null })), baselineContext);
     assert.equal(Object.hasOwn(await f.open('other-off', { project: 'other', workstream: null }), 'branch'), false);
     assert.deepEqual(await f.branch({ action: 'settings' }), { project: 'demo', enabled: false });

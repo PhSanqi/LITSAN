@@ -24,7 +24,7 @@ for (const [route, source] of pages) {
   const publicSource = source.replace(/<a class="console-entry"[^>]*>.*?<\/a>/g, "");
   // Rewrite only *navigation/asset attributes*, never code examples such as
   // http://127.0.0.1:3001/memhub/mcp inside the documentation.
-  const html = publicSource.replace(/((?:href|src)=["'])\/memhub(?=\/|["'])/g, "$1/LITSAN");
+  const html = publicSource.replace(/((?:href|src)=["'])\/memhub(?=\/|#|["'])/g, "$1/LITSAN");
   const privateLink = /(?:href|src)=["'][^"']*\/(?:user|admin)(?:\/|["'?#])/i;
   if (privateLink.test(html) || /(?:href|src)=["']\/LITSAN\/(?:user|admin)/i.test(html)) {
     throw new Error(`Private workspace link found in public route: ${route || "/"}`);

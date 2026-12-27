@@ -1,14 +1,15 @@
+import { EntryLru } from "./entry-lru.js";
 import { env } from "./brand.mjs";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import type {
   DistilledCanonicalTime,
   DistilledFactMetadataSet,
   DistillationEvidenceItem
 } from "./contracts/distillation.js";
 import type { HydratedMemoryEvidence } from "./memory-hydration.js";
-import { listCaptureEvents } from "./capture.js";
+import { listCaptureIndexEntries, readIndexedCaptureEvent } from "./capture.js";
 import { tokenizeRetrievalText } from "./retrieval-ranker.js";
 import {
   buildEventSeriesSidecar,
@@ -34,6 +35,7 @@ export interface DerivedFactRetrievalHit {
   text: string;
   canonical_time?: DistilledCanonicalTime;
   supersedes?: { text: string; fact_id?: string };
+  superseded?: boolean;
   evidence_refs: string[];
   parent_evidence_refs?: string[];
   score: number;
@@ -165,10 +167,10 @@ const IRREGULAR = new Map<string, string>([
 ]);
 
 let embedderPromise: Promise<LocalEmbedder> | null = null;
-const documentVectorCache = new Map<string, Promise<number[]>>();
-const queryVectorCache = new Map<string, Promise<number[]>>();
-const revisionIndexCache = new Map<string, Promise<PersistedDerivedFactRevisionIndex>>();
-const lexicalPreparedCache = new Map<string, { tokens: Set<string>; lower: string }>();
+const documentVectorCache = new EntryLru<Promise<number[]>>(8192);
+const queryVectorCache = new EntryLru<Promise<number[]>>(1024);
+const revisionIndexCache = new EntryLru<{scope: string; promise: Promise<PersistedDerivedFactRevisionIndex>}>(32);
+const lexicalPreparedCache = new EntryLru<{ tokens: Set<string>; lower: string }>(8192);
 
 /**
  * Query exact L2/L3 revision metadata as retrieval-sized fact units.
@@ -188,17 +190,38 @@ export async function retrieveDerivedRevisionEvidence(input: {
   maxRawEvidence?: number;
   rawEvidenceOrder?: RawEvidenceOrder;
   rawEvidenceSemanticLead?: number;
+  rawRanker?: RawRanker;
   expandEventSeries?: boolean;
   annotateTemporalEvidence?: boolean;
   temporalEvidenceOnly?: boolean;
   bindEventIdentity?: boolean;
   maxSeriesFacts?: number;
+  sinceDays?: number;
+  nowMs?: number;
 }): Promise<DerivedRevisionRetrievalResult> {
   const query = input.query.trim();
+  const nowMs = input.nowMs ?? Date.now();
+  const sinceDays = input.sinceDays !== undefined && Number.isFinite(input.sinceDays) && input.sinceDays > 0
+    ? Math.trunc(input.sinceDays)
+    : undefined;
+  const sinceCutoffIso = sinceDays !== undefined ? new Date(nowMs - sinceDays * 86_400_000).toISOString() : undefined;
+  const sinceCutoffDay = sinceCutoffIso?.slice(0, 10);
   const requestedMode = input.mode ?? derivedFactRetrievalMode();
   const maxFacts = Math.max(1, Math.min(24, Math.trunc(input.maxFacts ?? 8)));
   const maxRawEvidence = Math.max(0, Math.min(48, Math.trunc(input.maxRawEvidence ?? 4)));
-  const factCandidates = input.revisions.flatMap((revision) => factCandidatesForRevision(revision));
+  const supersededFactIds = collectSupersededFactIds(input.revisions);
+  const historicalQuery = queryWantsHistoricalContext(query);
+  const recencyConfig = historicalQuery ? { halfLifeDays: 0, floor: 1 } : derivedRecencyConfig();
+  const supersededFactor = historicalQuery ? 1 : derivedSupersededFactor();
+  const minFactScore = derivedFactMinScore();
+  const allFactCandidates = input.revisions.flatMap((revision) => factCandidatesForRevision(revision));
+  const factCandidates = sinceCutoffDay
+    ? allFactCandidates.filter((candidate) => {
+        if (candidate.layer === "L3") return true;
+        const factDay = factCandidateDate(candidate.fact);
+        return !factDay || factDay >= sinceCutoffDay;
+      })
+    : allFactCandidates;
 
   let semanticError: string | undefined;
   let mode: DerivedFactRetrievalMode = requestedMode;
@@ -211,7 +234,8 @@ export async function retrieveDerivedRevisionEvidence(input: {
       input.accountId,
       query,
       factCandidates,
-      requestedMode
+      requestedMode,
+      { nowMs, recency: recencyConfig, supersededFactIds, supersededFactor, minScore: minFactScore }
     );
     rankedFacts = ranked.ranked;
     revisionCacheHits = ranked.cacheHits;
@@ -219,11 +243,15 @@ export async function retrieveDerivedRevisionEvidence(input: {
   } catch (error) {
     semanticError = error instanceof Error ? error.message : String(error);
     mode = "lexical_fallback";
-    rankedFacts = await rankTextCandidates(query, factCandidates, "lexical");
+    rankedFacts = applyFactScoreAdjustments(
+      await rankTextCandidates(query, factCandidates, "lexical"),
+      { nowMs, recency: recencyConfig, supersededFactIds, supersededFactor, minScore: minFactScore }
+    );
   }
 
   let facts: DerivedFactRetrievalHit[] = rankedFacts.slice(0, maxFacts).map((ranked) => {
     const parent = ranked.item.metadata.parents.find((candidate) => candidate.parent_id === ranked.item.fact.parent_id);
+    const isSuperseded = supersededFactIds.has(ranked.item.fact.fact_id);
     return {
       memory_id: ranked.item.memoryId,
       ...(ranked.item.revisionId ? { revision_id: ranked.item.revisionId } : {}),
@@ -234,6 +262,7 @@ export async function retrieveDerivedRevisionEvidence(input: {
       text: ranked.item.fact.text,
       ...(ranked.item.fact.canonical_time ? { canonical_time: ranked.item.fact.canonical_time } : {}),
       ...(ranked.item.fact.supersedes ? { supersedes: ranked.item.fact.supersedes } : {}),
+      ...(isSuperseded ? { superseded: true } : {}),
       evidence_refs: ranked.item.fact.evidence_refs.slice(),
       ...(parent?.evidence_refs.length ? { parent_evidence_refs: parent.evidence_refs.slice() } : {}),
       score: round(ranked.score),
@@ -324,12 +353,21 @@ export async function retrieveDerivedRevisionEvidence(input: {
       query,
       facts,
       cachedSourceEvidence,
-      fallbackEvidenceRefs: input.revisions
-        .filter((revision) => revision.layer === "L2")
-        .flatMap((revision) => revision.source_evidence_refs),
+      fallbackEvidenceRefs: [
+        ...input.revisions
+          .filter((revision) => revision.layer === "L2")
+          .flatMap((revision) => revision.source_evidence_refs),
+        ...(rawPoolIsProject() ? cachedSourceEvidence.map((item) => item.evidence_ref) : [])
+      ],
       maxEvidence: maxRawEvidence,
       order: input.rawEvidenceOrder,
-      semanticLead: input.rawEvidenceSemanticLead
+      semanticLead: input.rawEvidenceSemanticLead,
+      nowMs,
+      recency: recencyConfig,
+      ...(sinceCutoffIso ? { sinceCutoffIso } : {}),
+      ...(input.rawRanker === "v2"
+        ? { rawRanker: "v2" as const, citingFactVectors: await citingFactVectorsForRevisions(input.stateRoot, input.accountId, input.revisions) }
+        : {})
     });
     rawEvidence = direct.evidence;
     directEvidenceRefs = direct.directRefs;
@@ -458,6 +496,11 @@ async function directEvidenceFromFacts(input: {
   maxEvidence: number;
   order?: RawEvidenceOrder;
   semanticLead?: number;
+  rawRanker?: RawRanker;
+  citingFactVectors?: ReadonlyMap<string, readonly number[]>;
+  nowMs?: number;
+  recency?: { halfLifeDays: number; floor: number };
+  sinceCutoffIso?: string;
 }): Promise<{
   evidence: DerivedEvidenceRetrievalHit[];
   directRefs: number;
@@ -493,13 +536,21 @@ async function directEvidenceFromFacts(input: {
   }
 
   const cachedByRef = new Map(input.cachedSourceEvidence.map((item) => [item.evidence_ref, item]));
-  const needsCaptureStore = [...new Set([...byRef.keys(), ...fallbackRefs])]
-    .some((ref) => !cachedByRef.has(ref));
-  const events = needsCaptureStore ? await listCaptureEvents(input.stateRoot, input.accountId) : [];
+  // Read only the candidate turns the index lacks (from the capture index), not every capture of the account.
+  const uncachedIds = new Set([...new Set([...byRef.keys(), ...fallbackRefs])]
+    .filter((ref) => !cachedByRef.has(ref))
+    .map((ref) => ref.slice(3)));
+  const events = uncachedIds.size > 0 ? await readCaptureEventsById(input.stateRoot, input.accountId, uncachedIds) : [];
   const eventById = new Map(events.map((event) => [event.event_id, event]));
   const queryTerms = normalizedQueryTerms(input.query);
   const queryVector = await embeddedQuery(input.query);
   const ranked: DerivedEvidenceRetrievalHit[] = [];
+  const v2 = input.rawRanker === "v2"
+    ? {
+        bm25: bm25Scorer(queryTerms, input.cachedSourceEvidence),
+        dates: questionDates(input.query)
+      }
+    : null;
   // Preserve the proven revision-evidence candidate order. Cached semantic
   // scoring should be behaviorally equivalent to the old query-time raw-L1
   // rerank; fact provenance only supplements refs absent from that immutable
@@ -518,22 +569,53 @@ async function directEvidenceFromFacts(input: {
     if (!candidateRefs.has(ref)) candidateRefs.set(ref, { parentScore: meta.parentScore, source: "direct" });
   }
 
+  const model = derivedEmbeddingModel();
+  const minRawScore = derivedRawMinScore();
+  const nowMs = input.nowMs ?? Date.now();
+  const recency = input.recency ?? { halfLifeDays: 0, floor: 1 };
   for (const [ref] of candidateRefs) {
     const cached = cachedByRef.get(ref);
     const event = cached ? undefined : eventById.get(ref.slice(3));
     const text = cached?.text ?? (event ? captureEventText(event) : "");
-    if (!text) continue;
+    if (!text || isAutomationNoiseTurn(text)) continue;
+    const timestamp = cached?.timestamp ?? event!.timestamp;
+    if (input.sinceCutoffIso && timestamp && timestamp < input.sinceCutoffIso) continue;
     const lexical = lexicalMatch(queryTerms, text);
-    const semantic = cached?.vector?.length ? clamp01(cosine(queryVector, cached.vector)) : 0;
+    const decay = recencyMultiplier(timestamp, nowMs, recency);
+    if (v2) {
+      // v2: the turn vector is expanded with the distilled facts that cite it, lexical
+      // matching is IDF-weighted, and a date named in the question boosts turns from that day.
+      const expanded = cached?.vector?.length ? input.citingFactVectors?.get(ref) ?? cached.vector : undefined;
+      const semantic = expanded ? calibrateSemanticScore(cosine(queryVector, expanded), model) : 0;
+      const bm25 = cached ? v2.bm25(cached.tokens) : 0;
+      const messageDate = evidenceMessageDate(text) ?? (timestamp ?? "").slice(0, 10);
+      const dateBoost = questionDateBoost(v2.dates, messageDate);
+      const score = (0.82 * semantic + 0.18 * bm25) * decay + dateBoost;
+      if (minRawScore > 0 && score < minRawScore) continue;
+      ranked.push({
+        evidence_ref: ref,
+        layer: cached?.layer ?? "L1",
+        timestamp,
+        project_id: cached ? cached.project_id : (event!.project_hint ?? null),
+        text,
+        score: round(score),
+        semantic_score: round(semantic),
+        lexical_score: round(bm25),
+        matched_terms: lexical.matched.slice(0, 16)
+      });
+      continue;
+    }
+    const semantic = cached?.vector?.length ? calibrateSemanticScore(cosine(queryVector, cached.vector), model) : 0;
     // Match the proven raw-evidence retrieval weighting, but consume vectors
     // precomputed with the immutable L2 revision instead of embedding hundreds
     // of L1 rows during every query. Direct fact provenance remains the
     // deterministic tiebreaker when fused scores are equal.
-    const score = clamp01(0.82 * semantic + 0.18 * lexical.score);
+    const score = clamp01((0.82 * semantic + 0.18 * lexical.score) * decay);
+    if (minRawScore > 0 && score < minRawScore) continue;
     ranked.push({
       evidence_ref: ref,
       layer: cached?.layer ?? "L1",
-      timestamp: cached?.timestamp ?? event!.timestamp,
+      timestamp,
       project_id: cached ? cached.project_id : (event!.project_hint ?? null),
       text,
       score: round(score),
@@ -552,6 +634,130 @@ async function directEvidenceFromFacts(input: {
     directRefs: byRef.size,
     lexicalFallbackRefs
   };
+}
+
+/** "v2" ranks raw turns by fact-expanded vectors, BM25 and question dates. */
+export type RawRanker = "v2";
+
+const citingFactVectorCache = new EntryLru<Promise<Map<string, number[]>>>(32);
+
+/**
+ * For every source turn of the revisions, its own vector plus twice the mean vector of the
+ * distilled facts that cite it, normalised. Computed once per immutable revision index.
+ */
+async function citingFactVectorsForRevisions(
+  stateRoot: string,
+  accountId: string,
+  revisions: readonly HydratedMemoryEvidence[]
+): Promise<Map<string, number[]>> {
+  const output = new Map<string, number[]>();
+  for (const revision of revisions) {
+    if (revision.layer !== "L2" || !revision.revision_id || !revision.fact_metadata) continue;
+    const { index } = await ensureDerivedFactRevisionIndex({
+      stateRoot,
+      accountId,
+      revisionId: revision.revision_id,
+      memoryId: revision.memory_id,
+      layer: "L2",
+      factMetadata: revision.fact_metadata
+    });
+    const key = `${index.signature}\u0000${index.source_evidence.length}`;
+    let pending = citingFactVectorCache.get(key);
+    if (!pending) {
+      pending = Promise.resolve(expandedTurnVectors(index));
+      citingFactVectorCache.set(key, pending);
+    }
+    for (const [ref, vector] of await pending) if (!output.has(ref)) output.set(ref, vector);
+  }
+  return output;
+}
+
+function expandedTurnVectors(index: PersistedDerivedFactRevisionIndex): Map<string, number[]> {
+  const rowById = new Map(index.rows.map((row) => [row.fact_id, row.vector]));
+  const sums = new Map<string, { sum: number[]; count: number }>();
+  for (const fact of index.fact_metadata.facts) {
+    const vector = rowById.get(fact.fact_id);
+    if (!vector?.length) continue;
+    for (const ref of fact.evidence_refs ?? []) {
+      let entry = sums.get(ref);
+      if (!entry) { entry = { sum: new Array<number>(vector.length).fill(0), count: 0 }; sums.set(ref, entry); }
+      for (let i = 0; i < vector.length; i += 1) entry.sum[i]! += vector[i]!;
+      entry.count += 1;
+    }
+  }
+  const output = new Map<string, number[]>();
+  for (const item of index.source_evidence) {
+    const entry = sums.get(item.evidence_ref);
+    if (!entry || !item.vector?.length) continue;
+    const expanded = item.vector.map((value, i) => value + 2 * entry.sum[i]! / entry.count);
+    const norm = Math.hypot(...expanded) || 1;
+    output.set(item.evidence_ref, expanded.map((value) => value / norm));
+  }
+  return output;
+}
+
+/** BM25 (k1 1.2, b 0.75, binary term frequency) over the revision's source turns, max-normalised. */
+function bm25Scorer(
+  queryTerms: readonly string[],
+  corpus: ReadonlyArray<{ tokens: readonly string[] }>
+): (tokens: readonly string[]) => number {
+  if (queryTerms.length === 0 || corpus.length === 0) return () => 0;
+  const sets = corpus.map((item) => new Set(item.tokens));
+  const avgLength = corpus.reduce((sum, item) => sum + item.tokens.length, 0) / corpus.length || 1;
+  const terms = queryTerms.map((term) => {
+    const variants = termVariants(term);
+    const df = sets.reduce((count, set) => count + (variants.some((variant) => set.has(variant)) ? 1 : 0), 0);
+    return { variants, idf: df === 0 ? 0 : Math.log(1 + (corpus.length - df + 0.5) / (df + 0.5)) };
+  }).filter((term) => term.idf > 0);
+  const raw = (set: ReadonlySet<string>, length: number) => terms.reduce((sum, term) =>
+    term.variants.some((variant) => set.has(variant))
+      ? sum + term.idf * 2.2 / (1 + 1.2 * (0.25 + 0.75 * length / avgLength))
+      : sum, 0);
+  const max = Math.max(0, ...sets.map((set, i) => raw(set, corpus[i]!.tokens.length)));
+  return (tokens) => max > 0 ? raw(new Set(tokens), tokens.length) / max : 0;
+}
+
+const MONTH_NAMES = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+
+/** Dates named in the question: day-month-year, month-day-year, else month-year or "in YYYY". */
+function questionDates(query: string): Array<{ year: number; month?: number; day?: number }> {
+  const text = query.toLocaleLowerCase();
+  const months = MONTH_NAMES.join("|");
+  const output: Array<{ year: number; month?: number; day?: number }> = [];
+  for (const m of text.matchAll(/\b(20\d{2})[-/.](0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\d|3[01])\b/gu)) {
+    output.push({ year: Number(m[1]), month: Number(m[2]), day: Number(m[3]) });
+  }
+  for (const m of text.matchAll(/(20\d{2})\s*年\s*(0?[1-9]|1[0-2])\s*月(?:\s*(0?[1-9]|[12]\d|3[01])\s*[日号])?/gu)) {
+    output.push({ year: Number(m[1]), month: Number(m[2]), ...(m[3] ? { day: Number(m[3]) } : {}) });
+  }
+  for (const m of text.matchAll(new RegExp(`(\\d{1,2})(?:st|nd|rd|th)?\\s+(${months}),?\\s+(\\d{4})`, "gu"))) {
+    output.push({ year: Number(m[3]), month: MONTH_NAMES.indexOf(m[2]!) + 1, day: Number(m[1]) });
+  }
+  for (const m of text.matchAll(new RegExp(`(${months})\\s+(\\d{1,2})(?:st|nd|rd|th)?,?\\s+(\\d{4})`, "gu"))) {
+    output.push({ year: Number(m[3]), month: MONTH_NAMES.indexOf(m[1]!) + 1, day: Number(m[2]) });
+  }
+  if (output.length > 0) return output;
+  for (const m of text.matchAll(new RegExp(`(${months}),?\\s+(\\d{4})`, "gu"))) {
+    output.push({ year: Number(m[2]), month: MONTH_NAMES.indexOf(m[1]!) + 1 });
+  }
+  for (const m of text.matchAll(/\b(?:in|of|during)\s+(\d{4})\b/gu)) output.push({ year: Number(m[1]) });
+  return output;
+}
+
+function questionDateBoost(dates: ReadonlyArray<{ year: number; month?: number; day?: number }>, messageDate: string): number {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/u.exec(messageDate);
+  if (!m || dates.length === 0) return 0;
+  const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  let boost = 0;
+  for (const date of dates) {
+    if (date.year !== year) continue;
+    if (date.month === undefined) boost = Math.max(boost, 0.03);
+    else if (date.month !== month) continue;
+    else if (date.day === undefined) boost = Math.max(boost, 0.15);
+    else if (date.day === day) boost = Math.max(boost, 0.3);
+    else if (Math.abs(date.day - day) <= 7) boost = Math.max(boost, 0.075);
+  }
+  return boost;
 }
 
 /**
@@ -638,7 +844,8 @@ async function cachedSourceEvidenceForRevisions(
           layer: "L2"
         });
     if (!index) continue;
-    for (const item of index.source_evidence) {
+    const withTurns = await backfillRevisionSourceEvidence(stateRoot, accountId, revision, index);
+    for (const item of withTurns.source_evidence) {
       if (seen.has(item.evidence_ref)) continue;
       seen.add(item.evidence_ref);
       primeLexicalPreparedCache(item.text, item.tokens, item.lower_text);
@@ -646,6 +853,170 @@ async function cachedSourceEvidenceForRevisions(
     }
   }
   return output;
+}
+
+async function readCaptureEventsById(stateRoot: string, accountId: string, ids: ReadonlySet<string>) {
+  const entries = (await listCaptureIndexEntries(stateRoot, accountId)).filter((entry) => ids.has(entry.event_id));
+  const events = await Promise.all(entries.map((entry) => readIndexedCaptureEvent(stateRoot, entry).catch(() => null)));
+  return events.filter((event): event is NonNullable<typeof event> => event !== null);
+}
+
+/** Per account+revision: at most one build in flight, refs already tried, and a retry backoff after a failure. */
+interface SourceBackfillState {
+  running?: Promise<PersistedDerivedFactRevisionIndex>;
+  attempted: Set<string>;
+  retryAfter: number;
+}
+const sourceBackfills = new Map<string, SourceBackfillState>();
+const projectTurnRefCache = new EntryLru<{ at: number; refs: Promise<string[]> }>(128);
+const primedSourceIndexes = new WeakSet<PersistedDerivedFactRevisionIndex>();
+
+function rawPoolIsProject(): boolean {
+  return env("DERIVED_RAW_POOL")?.trim().toLocaleLowerCase() === "project";
+}
+
+/** LITSAN_DERIVED_RAW_POOL_REFRESH_SECONDS (default 600): how stale the project turn list may be. */
+function rawPoolRefreshMs(): number {
+  const raw = env("DERIVED_RAW_POOL_REFRESH_SECONDS")?.trim();
+  const seconds = raw ? Number(raw) : 600;
+  return (Number.isFinite(seconds) && seconds >= 0 ? seconds : 600) * 1000;
+}
+
+/**
+ * Complete captured turns of a project, from the capture index only (no event files read), refreshed at most
+ * once per LITSAN_DERIVED_RAW_POOL_REFRESH_SECONDS. Turns newer than that are still served by the fresh-turn
+ * lane. A failed refresh keeps the previous list.
+ */
+async function projectTurnRefs(stateRoot: string, accountId: string, projectId: string): Promise<string[]> {
+  const key = `${stateRoot}\u0000${accountId}\u0000${projectId}`;
+  const cached = projectTurnRefCache.get(key);
+  if (cached && Date.now() - cached.at < rawPoolRefreshMs()) return cached.refs;
+  const previous = cached?.refs ?? Promise.resolve<string[]>([]);
+  const refs = listCaptureIndexEntries(stateRoot, accountId, { projectId, completeOnly: true })
+    .then((entries) => entries.map((entry) => `l1:${entry.event_id}`))
+    .catch(async (error) => {
+      console.error("[litsan] derived raw pool listing:", error instanceof Error ? error.message : String(error));
+      return previous.catch(() => []);
+    });
+  projectTurnRefCache.set(key, { at: Date.now(), refs });
+  return refs;
+}
+
+/** Seed the embedding cache with the turn vectors an index already holds, so a rebuild embeds only new turns. */
+function primeSourceEvidenceVectors(index: PersistedDerivedFactRevisionIndex): void {
+  if (primedSourceIndexes.has(index)) return;
+  primedSourceIndexes.add(index);
+  for (const row of index.source_evidence) {
+    const key = derivedRetrievalCacheKey(`document\u0000${row.text}`);
+    if (!documentVectorCache.has(key)) documentVectorCache.set(key, Promise.resolve(row.vector));
+  }
+}
+
+/**
+ * Indexes built by the gateway carry no source turns, or only an incremental revision's
+ * own new turns: only offline prewarm passes the full set.
+ * Without them every raw turn of a real project scores semantic 0. Build them from
+ * the capture store for every turn the revision's facts cite plus its own L1 refs, with the
+ * same text the uncached path delivers. LITSAN_DERIVED_SOURCE_BACKFILL: "off" (default, until
+ * the owner decides), "async" serves the current index and builds in the background, "sync"
+ * waits. Failure keeps the current index. With LITSAN_DERIVED_RAW_POOL=project it also indexes every
+ * complete captured turn of the revision's project.
+ *
+ * Updates are incremental: turns already in the index keep their vectors and only missing turns are
+ * read and embedded; one build per revision runs at a time; a turn that was tried and has no usable
+ * capture is not retried by this process; after a failure the revision waits one refresh interval.
+ */
+async function backfillRevisionSourceEvidence(
+  stateRoot: string,
+  accountId: string,
+  revision: HydratedMemoryEvidence,
+  index: PersistedDerivedFactRevisionIndex
+): Promise<PersistedDerivedFactRevisionIndex> {
+  const mode = env("DERIVED_SOURCE_BACKFILL")?.trim().toLocaleLowerCase() || "off";
+  if ((mode !== "sync" && mode !== "async") || !revision.revision_id || !revision.fact_metadata) return index;
+  const key = `${stateRoot}\u0000${accountId}\u0000${revision.revision_id}`;
+  let state = sourceBackfills.get(key);
+  if (!state) {
+    state = { attempted: new Set(), retryAfter: 0 };
+    sourceBackfills.set(key, state);
+  }
+  if (state.running) return mode === "sync" ? state.running : index;
+  if (Date.now() < state.retryAfter) return index;
+  // An incremental L2 revision lists only its own new turns in source_evidence_refs; the turns
+  // its facts cite are the rest of the candidate pool and need vectors too.
+  const factMetadata = revision.fact_metadata;
+  // LITSAN_DERIVED_RAW_POOL=project: every captured turn of the revision's project is a candidate,
+  // not only the turns the current facts cite (most distilled turns stop being cited later).
+  const projectRefs = rawPoolIsProject() && revision.project_id
+    ? await projectTurnRefs(stateRoot, accountId, revision.project_id)
+    : [];
+  const refs = unique([
+    ...revision.source_evidence_refs,
+    ...factMetadata.facts.flatMap((fact) => fact.evidence_refs ?? []),
+    ...factMetadata.parents.flatMap((parent) => parent.evidence_refs ?? []),
+    ...projectRefs
+  ].filter((ref) => /^l1:[^:]+$/.test(ref)));
+  const indexed = new Set(index.source_evidence.map((item) => item.evidence_ref));
+  const tried = state.attempted;
+  const missing = refs.filter((ref) => !indexed.has(ref) && !tried.has(ref));
+  if (missing.length === 0) return index;
+  for (const ref of missing) tried.add(ref);
+  const current = state;
+  const started = Date.now();
+  const running = (async () => {
+    const events = await readCaptureEventsById(stateRoot, accountId, new Set(missing.map((ref) => ref.slice(3))));
+    const added: DistillationEvidenceItem[] = [];
+    for (const event of events) {
+      if (event.provenance?.origin === "automation") continue;
+      const content = captureEventText(event);
+      if (!content || isAutomationNoiseTurn(content)) continue;
+      added.push({
+        ref: `l1:${event.event_id}`,
+        kind: "turn",
+        layer: "L1",
+        timestamp: event.timestamp,
+        ...(event.project_hint ? { project_id: event.project_hint } : {}),
+        conversation_id: event.conversation_id,
+        content
+      });
+    }
+    if (added.length === 0) return index;
+    primeSourceEvidenceVectors(index);
+    const kept: DistillationEvidenceItem[] = index.source_evidence.map((row) => ({
+      ref: row.evidence_ref,
+      kind: "turn",
+      layer: "L1",
+      timestamp: row.timestamp,
+      ...(row.project_id ? { project_id: row.project_id } : {}),
+      ...(row.conversation_id ? { conversation_id: row.conversation_id } : {}),
+      content: row.text
+    }));
+    const merged = [...kept, ...added];
+    const toEmbed = sourceEvidenceRows(merged)
+      .filter((row) => !documentVectorCache.has(derivedRetrievalCacheKey(`document\u0000${row.text}`))).length;
+    const built = (await ensureDerivedFactRevisionIndex({
+      stateRoot,
+      accountId,
+      revisionId: revision.revision_id!,
+      memoryId: revision.memory_id,
+      layer: "L2",
+      factMetadata,
+      sourceEvidence: merged
+    })).index;
+    primedSourceIndexes.add(built);
+    console.error(`[litsan] derived source backfill: revision ${revision.revision_id} +${added.length} turns, ` +
+      `${kept.length} kept, ${toEmbed} embedded, ${Date.now() - started} ms`);
+    return built;
+  })().catch((error) => {
+    console.error("[litsan] derived source backfill:", error instanceof Error ? error.message : String(error));
+    for (const ref of missing) tried.delete(ref);
+    current.retryAfter = Date.now() + Math.max(rawPoolRefreshMs(), 60_000);
+    return index;
+  }).finally(() => {
+    if (current.running === running) current.running = undefined;
+  });
+  current.running = running;
+  return mode === "sync" ? running : index;
 }
 
 async function cachedEventSeriesForRevisions(
@@ -1198,6 +1569,41 @@ async function readExistingDerivedFactRevisionIndex(input: {
   return index;
 }
 
+interface FactScoreAdjustmentOptions {
+  nowMs: number;
+  recency: { halfLifeDays: number; floor: number };
+  supersededFactIds: ReadonlySet<string>;
+  supersededFactor: number;
+  minScore: number;
+}
+
+function applyFactScoreAdjustments<T extends {
+  layer: "L2" | "L3";
+  fact: DistilledFactMetadataSet["facts"][number];
+}>(
+  ranked: readonly RankedTextCandidate<T>[],
+  options: FactScoreAdjustmentOptions
+): Array<RankedTextCandidate<T>> {
+  const adjusted: Array<RankedTextCandidate<T>> = [];
+  for (const entry of ranked) {
+    let score = entry.score;
+    if (entry.item.layer === "L2" && options.recency.halfLifeDays > 0) {
+      score *= recencyMultiplier(factCandidateDate(entry.item.fact), options.nowMs, options.recency);
+    }
+    if (options.supersededFactor < 1 && options.supersededFactIds.has(entry.item.fact.fact_id)) {
+      score *= options.supersededFactor;
+    }
+    score = clamp01(score);
+    if (options.minScore > 0 && score < options.minScore) continue;
+    adjusted.push({ ...entry, score });
+  }
+  return adjusted.sort((left, right) =>
+    right.score - left.score ||
+    right.lexicalScore - left.lexicalScore ||
+    right.text.length - left.text.length
+  );
+}
+
 async function rankFactCandidates<T extends {
   memoryId: string;
   revisionId?: string;
@@ -1210,18 +1616,24 @@ async function rankFactCandidates<T extends {
   accountId: string,
   query: string,
   candidates: readonly T[],
-  mode: "lexical" | "semantic"
+  mode: "lexical" | "semantic",
+  adjustments: FactScoreAdjustmentOptions
 ): Promise<{ ranked: Array<RankedTextCandidate<T>>; cacheHits: number; cacheMisses: number }> {
   if (candidates.length === 0) return { ranked: [], cacheHits: 0, cacheMisses: 0 };
   if (mode === "lexical") {
-    return { ranked: await rankTextCandidates(query, candidates, "lexical"), cacheHits: 0, cacheMisses: 0 };
+    return {
+      ranked: applyFactScoreAdjustments(await rankTextCandidates(query, candidates, "lexical"), adjustments),
+      cacheHits: 0,
+      cacheMisses: 0
+    };
   }
   const queryTerms = normalizedQueryTerms(query);
   const lexical = candidates.map((candidate) => lexicalMatch(queryTerms, candidate.text));
   const queryVector = await embeddedQuery(query);
   const resolved = await revisionVectorsForCandidates(stateRoot, accountId, candidates);
-  const semanticScores = resolved.vectors.map((vector) => cosine(queryVector, vector));
-  const ranked = candidates.map((item, index) => {
+  const model = derivedEmbeddingModel();
+  const semanticScores = resolved.vectors.map((vector) => calibrateSemanticScore(cosine(queryVector, vector), model));
+  const base = candidates.map((item, index) => {
     const semanticScore = clamp01(semanticScores[index] ?? 0);
     const lexicalScore = lexical[index]!.score;
     return {
@@ -1232,12 +1644,12 @@ async function rankFactCandidates<T extends {
       lexicalScore,
       matchedTerms: lexical[index]!.matched
     };
-  }).sort((left, right) =>
-    right.score - left.score ||
-    right.lexicalScore - left.lexicalScore ||
-    right.text.length - left.text.length
-  );
-  return { ranked, cacheHits: resolved.cacheHits, cacheMisses: resolved.cacheMisses };
+  });
+  return {
+    ranked: applyFactScoreAdjustments(base, adjustments),
+    cacheHits: resolved.cacheHits,
+    cacheMisses: resolved.cacheMisses
+  };
 }
 
 async function revisionVectorsForCandidates<T extends {
@@ -1331,8 +1743,17 @@ async function ensureDerivedFactRevisionIndex(input: {
   const path = derivedFactRevisionIndexPath(input.stateRoot, input.accountId, input.revisionId, model);
   const signature = derivedRevisionSignature(input.memoryId, input.layer, input.factMetadata, model);
   const memoryKey = `${path}\u0000${signature}`;
-  const existing = revisionIndexCache.get(memoryKey);
-  if (existing) return { index: await existing, cacheHit: true };
+  const scope = JSON.stringify([input.stateRoot, input.accountId, input.layer, input.memoryId, model]);
+  for (const [key, entry] of revisionIndexCache) {
+    if (entry.scope === scope && key !== memoryKey) revisionIndexCache.delete(key);
+  }
+  const existing = revisionIndexCache.get(memoryKey)?.promise;
+  if (existing) {
+    const cached = await existing.catch(() => null);
+    if (cached && (!input.sourceEvidence || derivedIndexCoversRequest(cached, input, model))) {
+      return { index: cached, cacheHit: true };
+    }
+  }
 
   let loadedFromDisk = false;
   const promise = (async () => {
@@ -1341,6 +1762,26 @@ async function ensureDerivedFactRevisionIndex(input: {
       loadedFromDisk = true;
       primeDocumentVectorCache(disk, input.factMetadata);
       return disk;
+    }
+    let inheritedSibling: PersistedDerivedFactRevisionIndex | null = null;
+    if (disk && derivedIndexHasSameRevisionIdentity(disk, input, model)) {
+      primeDocumentVectorCache(disk, disk.fact_metadata);
+      primeSourceEvidenceVectors(disk);
+    } else {
+      // New revision for the same memory/layer: inherit unchanged fact and turn
+      // embeddings from the newest sibling index on disk so incremental L2 commits
+      // embed only newly added text instead of re-embedding the full history.
+      inheritedSibling = await readLatestSiblingDerivedFactRevisionIndex(
+        path,
+        input.memoryId,
+        input.layer,
+        model,
+        input.revisionId
+      );
+      if (inheritedSibling) {
+        primeDocumentVectorCache(inheritedSibling, inheritedSibling.fact_metadata);
+        primeSourceEvidenceVectors(inheritedSibling);
+      }
     }
 
     const rows = input.factMetadata.facts.map((fact) => ({
@@ -1351,7 +1792,9 @@ async function ensureDerivedFactRevisionIndex(input: {
       ? sourceEvidenceRows(input.sourceEvidence)
       : disk && derivedIndexHasSameRevisionIdentity(disk, input, model)
         ? disk.source_evidence.map(({ vector: _vector, ...row }) => row)
-        : [];
+        : input.layer === "L2" && inheritedSibling?.source_evidence?.length
+          ? inheritedSibling.source_evidence.map(({ vector: _vector, ...row }) => row)
+          : [];
     const [vectors, sourceVectors] = await Promise.all([
       embeddedDocuments(rows.map((row) => row.text)),
       embeddedDocuments(sourceRows.map((row) => row.text))
@@ -1382,12 +1825,21 @@ async function ensureDerivedFactRevisionIndex(input: {
       }))
     };
     await writeDerivedFactRevisionIndex(path, built);
+    if (env("DERIVED_INDEX_GC")?.trim().toLocaleLowerCase() !== "off") {
+      await pruneSupersededDerivedFactRevisionIndexes(
+        path,
+        input.memoryId,
+        input.layer,
+        model,
+        input.revisionId
+      ).catch(() => {});
+    }
     return built;
   })().catch((error) => {
-    revisionIndexCache.delete(memoryKey);
+    if (revisionIndexCache.get(memoryKey)?.promise === promise) revisionIndexCache.delete(memoryKey);
     throw error;
   });
-  revisionIndexCache.set(memoryKey, promise);
+  revisionIndexCache.set(memoryKey, {scope, promise});
   const index = await promise;
   return { index, cacheHit: loadedFromDisk };
 }
@@ -1479,6 +1931,119 @@ async function readDerivedFactRevisionIndex(path: string): Promise<PersistedDeri
   }
 }
 
+interface DerivedIndexFileHeader {
+  version?: string;
+  model?: string;
+  revision_id?: string;
+  memory_id?: string;
+  layer?: string;
+}
+
+async function readDerivedIndexHeader(filePath: string): Promise<DerivedIndexFileHeader | null> {
+  let handle;
+  try {
+    handle = await open(filePath, "r");
+    const buf = Buffer.allocUnsafe(512);
+    const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+    const prefix = buf.toString("utf8", 0, bytesRead);
+    const pick = (field: string): string | undefined => {
+      const m = new RegExp(`"${field}":"([^"]*)"`).exec(prefix);
+      return m?.[1];
+    };
+    return {
+      version: pick("version"),
+      model: pick("model"),
+      revision_id: pick("revision_id"),
+      memory_id: pick("memory_id"),
+      layer: pick("layer")
+    };
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+async function listSiblingDerivedIndexFiles(currentPath: string): Promise<Array<{ filePath: string; mtimeMs: number }>> {
+  const dir = dirname(currentPath);
+  const currentBase = basename(currentPath);
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch {
+    return [];
+  }
+  const candidates: Array<{ filePath: string; mtimeMs: number }> = [];
+  for (const name of names) {
+    if (name === currentBase || !name.endsWith(".json")) continue;
+    const filePath = join(dir, name);
+    try {
+      const info = await stat(filePath);
+      if (info.isFile()) candidates.push({ filePath, mtimeMs: info.mtimeMs });
+    } catch {
+      // Ignore concurrently deleted or transient files.
+    }
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return candidates;
+}
+
+async function readLatestSiblingDerivedFactRevisionIndex(
+  currentPath: string,
+  memoryId: string,
+  layer: "L2" | "L3",
+  model: string,
+  revisionId: string
+): Promise<PersistedDerivedFactRevisionIndex | null> {
+  const candidates = await listSiblingDerivedIndexFiles(currentPath);
+  for (const candidate of candidates) {
+    const header = await readDerivedIndexHeader(candidate.filePath);
+    if (!header ||
+        header.version !== DERIVED_INDEX_VERSION ||
+        header.model !== model ||
+        header.memory_id !== memoryId ||
+        header.layer !== layer ||
+        header.revision_id === revisionId) continue;
+    const parsed = await readDerivedFactRevisionIndex(candidate.filePath);
+    if (parsed &&
+        parsed.version === DERIVED_INDEX_VERSION &&
+        parsed.model === model &&
+        parsed.memory_id === memoryId &&
+        parsed.layer === layer &&
+        parsed.revision_id !== revisionId) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
+async function pruneSupersededDerivedFactRevisionIndexes(
+  currentPath: string,
+  memoryId: string,
+  layer: "L2" | "L3",
+  model: string,
+  revisionId: string
+): Promise<number> {
+  const candidates = await listSiblingDerivedIndexFiles(currentPath);
+  let removed = 0;
+  for (const candidate of candidates) {
+    const header = await readDerivedIndexHeader(candidate.filePath);
+    if (!header ||
+        header.version !== DERIVED_INDEX_VERSION ||
+        header.model !== model ||
+        header.memory_id !== memoryId ||
+        header.layer !== layer ||
+        header.revision_id === revisionId) continue;
+    try {
+      await unlink(candidate.filePath);
+      removed += 1;
+    } catch {
+      // Ignore already-deleted files.
+    }
+  }
+  return removed;
+}
+
 function sourceEvidenceRows(
   evidence: readonly DistillationEvidenceItem[]
 ): Array<Omit<PersistedDerivedFactRevisionIndex["source_evidence"][number], "vector">> {
@@ -1537,6 +2102,9 @@ export function derivedFactRevisionIndexPath(
 }
 
 export function resetDerivedFactRetrievalCachesForTests(): void {
+  sourceBackfills.clear();
+  projectTurnRefCache.clear();
+  citingFactVectorCache.clear();
   revisionIndexCache.clear();
   documentVectorCache.clear();
   queryVectorCache.clear();
@@ -1553,9 +2121,10 @@ async function rankTextCandidates<T extends { text: string }>(
   const lexical = candidates.map((candidate) => lexicalMatch(queryTerms, candidate.text));
   let semanticScores = candidates.map(() => 0);
   if (mode === "semantic") {
+    const model = derivedEmbeddingModel();
     const queryVector = await embeddedQuery(query);
     const vectors = await embeddedDocuments(candidates.map((candidate) => candidate.text));
-    semanticScores = vectors.map((vector) => cosine(queryVector, vector));
+    semanticScores = vectors.map((vector) => calibrateSemanticScore(cosine(queryVector, vector), model));
   }
   return candidates.map((item, index) => {
     const semanticScore = clamp01(semanticScores[index] ?? 0);
@@ -1668,6 +2237,84 @@ function derivedEmbeddingModel(): string {
   return env("DERIVED_FACT_EMBEDDING_MODEL")?.trim() || DEFAULT_MODEL;
 }
 
+/** Optional minimum fused score floor (0-1) for raw L1 evidence; 0 keeps all candidates. */
+function derivedRawMinScore(): number {
+  const raw = Number(env("DERIVED_RAW_MIN_SCORE"));
+  return Number.isFinite(raw) && raw > 0 && raw < 1 ? raw : 0;
+}
+
+/** Optional minimum fused score floor (0-1) for derived L2/L3 facts; 0 keeps all candidates. */
+function derivedFactMinScore(): number {
+  const raw = Number(env("DERIVED_FACT_MIN_SCORE"));
+  return Number.isFinite(raw) && raw > 0 && raw < 1 ? raw : 0;
+}
+
+function derivedRecencyConfig(): { halfLifeDays: number; floor: number } {
+  const halfLife = Number(env("DERIVED_RECENCY_HALF_LIFE_DAYS"));
+  const halfLifeDays = Number.isFinite(halfLife) && halfLife > 0 ? halfLife : 0;
+  const rawFloor = Number(env("DERIVED_RECENCY_FLOOR"));
+  const floor = Number.isFinite(rawFloor) && rawFloor >= 0.5 && rawFloor <= 1 ? rawFloor : 0.82;
+  return { halfLifeDays, floor };
+}
+
+function derivedSupersededFactor(): number {
+  const raw = Number(env("DERIVED_SUPERSEDED_FACTOR"));
+  return Number.isFinite(raw) && raw >= 0.1 && raw <= 1 ? raw : 0.55;
+}
+
+export function factCandidateDate(fact: Pick<DistilledFactMetadataSet["facts"][number], "canonical_time" | "parent_heading">): string | undefined {
+  const fromCanonical = fact.canonical_time?.start ?? fact.canonical_time?.raw;
+  const canonicalMatch = fromCanonical ? /\b(20\d{2}-\d{2}-\d{2})\b/.exec(fromCanonical) : null;
+  if (canonicalMatch) return canonicalMatch[1];
+  const headingMatch = fact.parent_heading ? /\b(20\d{2}-\d{2}-\d{2})\b/.exec(fact.parent_heading) : null;
+  return headingMatch?.[1];
+}
+
+export function queryWantsHistoricalContext(query: string): boolean {
+  if (questionDates(query).length > 0) return true;
+  return /\b(?:previous|previously|before|used\s+to|originally|legacy|history|historical|earlier|changed\s+from|superseded)\b|以前|之前|原本|历史|旧版|最早|曾经|为什么改/iu.test(query);
+}
+
+export function recencyMultiplier(
+  dateOrTimestamp: string | undefined,
+  nowMs: number,
+  config: { halfLifeDays: number; floor: number }
+): number {
+  if (!dateOrTimestamp || config.halfLifeDays <= 0 || config.floor >= 1) return 1;
+  const iso = /^\d{4}-\d{2}-\d{2}$/.test(dateOrTimestamp) ? `${dateOrTimestamp}T00:00:00Z` : dateOrTimestamp;
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return 1;
+  const ageDays = (nowMs - parsed) / 86_400_000;
+  if (ageDays <= 0) return 1;
+  return config.floor + (1 - config.floor) * Math.exp(-Math.LN2 * ageDays / config.halfLifeDays);
+}
+
+export function collectSupersededFactIds(revisions: readonly HydratedMemoryEvidence[]): Set<string> {
+  const superseded = new Set<string>();
+  const allFacts = revisions.flatMap((revision) => revision.fact_metadata?.facts ?? []);
+  for (const fact of allFacts) {
+    if (fact.supersedes?.fact_id) superseded.add(fact.supersedes.fact_id);
+  }
+  return superseded;
+}
+
+/**
+ * E5 multilingual models have an anisotropic cosine distribution concentrated in ~[0.72, 0.95].
+ * Linearly stretch that range onto [0, 1] so semantic and lexical signals blend cleanly and
+ * sufficiency thresholds remain calibrated. Non-E5 models use raw clamped cosine unchanged.
+ */
+export function calibrateSemanticScore(rawCosine: number, model = derivedEmbeddingModel()): number {
+  if (!Number.isFinite(rawCosine) || rawCosine <= 0) return 0;
+  if (!/\b(?:multilingual-)?e5(?:-|$)/i.test(model)) return clamp01(rawCosine);
+  return clamp01((rawCosine - 0.72) / 0.23);
+}
+
+/** Filter automated harness relay events that carry no durable user/decision memory. */
+export function isAutomationNoiseTurn(text: string): boolean {
+  const head = text.trimStart().slice(0, 260);
+  return /^(?:user:\s*)?(?:<(?:task-notification|side-sessions-event|ci-monitor-event|scheduled-wakeup|agent-message)\b|<<autonomous-loop\b)/i.test(head);
+}
+
 function embeddedQuery(query: string): Promise<number[]> {
   const key = derivedRetrievalCacheKey(`query\u0000${query}`);
   const cached = queryVectorCache.get(key);
@@ -1675,7 +2322,7 @@ function embeddedQuery(query: string): Promise<number[]> {
   const promise = localEmbedder()
     .then((embedder) => embedder.embedOne(query, "query"))
     .catch((error) => {
-      queryVectorCache.delete(key);
+      queryVectorCache.deleteIfSame(key, promise);
       throw error;
     });
   queryVectorCache.set(key, promise);
@@ -1686,7 +2333,13 @@ async function embeddedDocuments(texts: readonly string[]): Promise<number[][]> 
   if (texts.length === 0) return [];
   const rows = texts.map((text) => ({ text, key: derivedRetrievalCacheKey(`document\u0000${text}`) }));
   const missingByKey = new Map<string, string>();
-  for (const row of rows) if (!documentVectorCache.has(row.key)) missingByKey.set(row.key, row.text);
+  // Hold the whole in-flight batch locally even if it exceeds the LRU capacity.
+  const active = new Map<string, Promise<number[]>>();
+  for (const row of rows) {
+    const hit = documentVectorCache.get(row.key);
+    if (hit) active.set(row.key, hit);
+    else missingByKey.set(row.key, row.text);
+  }
   if (missingByKey.size > 0) {
     const missing = [...missingByKey].map(([key, text]) => ({ key, text }));
     const embedder = await localEmbedder();
@@ -1700,13 +2353,14 @@ async function embeddedDocuments(texts: readonly string[]): Promise<number[][]> 
           return vector;
         })
         .catch((error) => {
-          documentVectorCache.delete(row.key);
+          documentVectorCache.deleteIfSame(row.key, vectorPromise);
           throw error;
         });
+      active.set(row.key, vectorPromise);
       documentVectorCache.set(row.key, vectorPromise);
     }
   }
-  return Promise.all(rows.map((row) => documentVectorCache.get(row.key)!));
+  return Promise.all(rows.map((row) => active.get(row.key)!));
 }
 
 function derivedFactRetrievalMode(): "lexical" | "semantic" {

@@ -6,7 +6,8 @@ export interface CardValidationContext {
   now?: number; fingerprint?: string; contaminated?: boolean;
 }
 export type { CardValidationResult } from "../../contracts/maintenance.js";
-const fail = (code: MaintenanceRejectCode, detail: string): CardValidationResult => ({ ok: false, code, detail });
+const fail = (code: MaintenanceRejectCode, detail: string, rule?: string, fixable = false): CardValidationResult =>
+  ({ ok: false, code, detail, ...(rule ? { rule } : {}), ...(fixable ? { fixable } : {}) });
 const record = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 export function validateCardAnswer(card: MaintenanceCard, answer: unknown, ctx: CardValidationContext = {}): CardValidationResult {
   if (ctx.accountId !== undefined && ctx.accountId !== card.account_id) return fail("wrong_account", "card belongs to another account");
@@ -18,11 +19,11 @@ export function validateCardAnswer(card: MaintenanceCard, answer: unknown, ctx: 
   }
   if (ctx.fingerprint !== undefined && ctx.fingerprint !== card.fingerprint) return fail("stale_fingerprint", "input changed");
   let serialized: string | undefined;
-  try { serialized = JSON.stringify(answer); } catch { return fail("schema_invalid", "answer must be JSON"); }
-  if (serialized && serialized.length > 8000) return fail("oversize", "answer exceeds 8000 characters");
+  try { serialized = JSON.stringify(answer); } catch { return fail("schema_invalid", "answer must be JSON", "answer_not_json", true); }
+  if (serialized && serialized.length > 8000) return fail("oversize", `answer must be at most 8000 characters as JSON (received ${serialized.length})`, "answer_too_long", true);
   const generator = maintenanceGenerators.get(card.kind);
   if (!generator) return fail("unsupported_kind", "no validator registered for this kind");
-  if (!record(answer)) return fail("schema_invalid", "answer must be an object");
-  if (ctx.contaminated) return fail("contaminated", "answer contains unsafe durable-memory text");
+  if (!record(answer)) return fail("schema_invalid", "answer must be an object", "answer_not_object", true);
+  if (ctx.contaminated) return fail("contaminated", "answer contains unsafe durable-memory text", "contaminated");
   return generator.validate(card, answer);
 }

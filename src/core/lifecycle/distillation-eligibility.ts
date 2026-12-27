@@ -7,7 +7,12 @@ export function distillationExclusion(event: { provenance?: Record<string, unkno
   return undefined;
 }
 
-export type DiscoverySkipReason = "auto_disabled" | "before_cutover" | "privacy_excluded" | "relation_relays" | "relation_duplicate_of" | "empty_text";
+export function isAutomationNoiseText(text: string): boolean {
+  const head = text.trimStart().slice(0, 260);
+  return /^(?:user:\s*)?(?:<(?:task-notification|side-sessions-event|ci-monitor-event|scheduled-wakeup|agent-message)\b|<<autonomous-loop\b)/i.test(head);
+}
+
+export type DiscoverySkipReason = "auto_disabled" | "before_cutover" | "privacy_excluded" | "relation_relays" | "relation_duplicate_of" | "automation_noise" | "empty_text";
 
 type DiscoveryContext = {
   autoEnabled: boolean;
@@ -24,6 +29,7 @@ export function discoverySkipReason(event: DiscoveryEvent, ctx: DiscoveryContext
   if (ctx.privacyExcluded) return "privacy_excluded";
   const relation = distillationExclusion(event);
   if (relation) return relation;
+  if (isAutomationNoiseText(event.user_text ?? "")) return "automation_noise";
   if (!event.user_text?.trim() || !event.assistant_text?.trim()) return "empty_text";
   return undefined;
 }

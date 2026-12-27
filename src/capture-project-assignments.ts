@@ -124,6 +124,8 @@ export function isSubstantiveProjectQuery(text: string): boolean {
 export async function projectClarification(input: {
   stateRoot: string; accountId: string; projects: Pick<ProjectReader, "suggest">;
   text: string; candidate?: string | null; continuityId?: string; rateLimit?: boolean; now?: number;
+  /** Remote chats: status ask_user, asked at most once per continuity (a chat that echoes its continuity_id). */
+  remote?: boolean;
 }) {
   if (!input.text.trim()) return undefined;
   const safe = normalizeCaptureEvent({ event_id: "clarification", host: "host", conversation_id: "clarification",
@@ -133,13 +135,14 @@ export async function projectClarification(input: {
     project: p.projectId, name: p.name, similarity: Number(p.similarity.toFixed(2))
   }));
   const result = {
-    status: "unresolved",
+    status: input.remote ? "ask_user" : "unresolved",
     ...(input.candidate ? { candidate: utf8Prefix(input.candidate, 80) } : {}),
     candidates,
     ask: candidates.length
       ? { zh: "属于哪个项目，还是保持全局？", en: "Which project, or keep global?" }
       : { zh: "属于哪个已有项目，还是保持全局？新建项目需用户批准。", en: "Which existing project, or keep global? Create via litsan_project_manage with user approval." },
-    how_to_answer: `litsan_turn action=assign project=<slug> continuity_id=${input.continuityId ?? "<id>"} (or keep_global=true)`
+    how_to_answer: `litsan_turn action=assign project=<slug> continuity_id=${input.continuityId ?? "<id>"} (or keep_global=true)`,
+    ...(input.remote ? { rule: "Ask once at the end of your answer; later turns echo continuity_id and inherit the answer." } : {})
   };
   const bytes = () => Buffer.byteLength(JSON.stringify(result, null, 2).replace(/\n/g, "\n  "), "utf8");
   while (bytes() > 600 && candidates.length) candidates.pop();
@@ -151,7 +154,7 @@ export async function projectClarification(input: {
       const now = input.now ?? Date.now();
       const prior = db.prepare("SELECT asked_at FROM capture_project_questions WHERE account_id=? AND continuity_id=?")
         .get(input.accountId, input.continuityId!) as { asked_at: number } | undefined;
-      if (prior && now - prior.asked_at < 30 * 60_000) return false;
+      if (prior && (input.remote || now - prior.asked_at < 30 * 60_000)) return false;
       db.prepare("INSERT OR REPLACE INTO capture_project_questions VALUES (?,?,?)").run(input.accountId, input.continuityId!, now);
       return true;
     }));

@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  closeCaptureIndexDb,
   markCaptureIngested,
   storeCaptureEvent
 } from "../dist/capture.js";
@@ -197,6 +198,7 @@ try {
   assert.equal(lineage.derived_job_id, "beta-l3-r3",
     "latest completed artifact revision should represent the lineage even when a newer exact noop also exists");
 } finally {
+  closeCaptureIndexDb(jobsRoot);
   await rm(jobsRoot, { recursive: true, force: true });
 }
 
@@ -311,6 +313,7 @@ try {
     "explicit legacy E2E captures should not masquerade as recoverable user evidence");
   assert.equal(audit.recovery.synthetic_complete_uningested_excluded, 1);
 } finally {
+  closeCaptureIndexDb(captureRoot);
   await rm(captureRoot, { recursive: true, force: true });
 }
 

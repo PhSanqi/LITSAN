@@ -1,6 +1,6 @@
 {
   "format": "memhub-vendor-manifest-v1",
-  "createdAt": "2026-11-02T11:03:23.865Z",
+  "createdAt": "2026-12-24T14:53:00.000Z",
   "upstream": {
     "repo": "https://github.com/MemTensor/memmy-agent",
     "tag": "v1.1.4",
@@ -189,7 +189,7 @@
     "memory": {
       "path": "memory-core/src",
       "files": 197,
-      "sha256": "6dffe2304f2a58be52bbfa864916019b80e9c46787c8d4f52fbb5a74206839c1"
+      "sha256": "7805ae3b85132ab1cbe32f960224c9da35dbcab48cf10f1220dac9310cc11c83"
     },
     "agentSource": {
       "path": "agent-source-core",

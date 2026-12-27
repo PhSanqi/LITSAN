@@ -61,7 +61,7 @@ export class EmbeddingJobProcessor {
             job,
             memory,
             text,
-            role: "query",
+            role: "document",
             vectorField: "vec",
             sourceHash: memory.memoryLayer === "Skill" || memory.memoryLayer === "L3"
                 ? retrievalDocumentSourceHash(memory)

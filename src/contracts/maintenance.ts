@@ -6,9 +6,11 @@ export type MaintenanceCardKind = "l2_chunk" | "arch_link" | "gap_check" | "arch
 export type MaintenanceCardStatus = "pending" | "leased" | "accepted" | "rejected" | "superseded";
 export type ClientExecution = "inline" | "delegate" | "background";
 export interface ClientProfile { execution: ClientExecution; max_card_tokens?: number; cards_per_turn?: number; model?: string; availability?: "busy" | "available" | "unknown"; available_tokens?: number }
-export interface L2ChunkEvent { date: string; title_en: string; title_zh: string; body_en: string; body_zh: string; evidence_refs: string[]; continues?: string }
+export interface L2ChunkEvent { date: string; title_en: string; title_zh: string; body_en: string; body_zh: string; evidence_refs: string[]; continues?: string; supersedes?: string }
 export interface L2Fact { ref: string; field: "user_text" | "assistant_text" | "tool_summary" | "reasoning_summary" | "content"; quote: string; state: "decision" | "suggestion" | "reported" | "pending" | "uncertain"; disposition: "kept" | "duplicate" | "transient" | "deferred"; events: number[]; reason?: string }
-export interface L2ChunkInput { items: DistillationEvidenceItem[]; context_items?: DistillationEvidenceItem[]; quality?: "facts-v1"; stage?: "extract" | "review"; candidate?: L2ChunkAnswer; required_facts?: L2Fact[]; completed_facts?: L2Fact[]; continuation?: number; prior_events?: { key: string; date: string; title_en: string }[]; base_recent?: { date: string; title: string }[] }
+export interface L2ChunkInput { items: DistillationEvidenceItem[]; context_items?: DistillationEvidenceItem[]; quality?: "facts-v1"; stage?: "extract" | "review"; candidate?: L2ChunkAnswer; required_facts?: L2Fact[]; completed_facts?: L2Fact[]; continuation?: number; prior_events?: { key: string; date: string; title_en: string }[]; base_recent?: { date: string; title: string }[];
+  /** Labelled turn self-summaries (L1 provenance.turn_summary); hints only, never evidence. */
+  self_summary_hints?: { label: string; hints: { ref: string; text: string }[] } }
 export interface L2ChunkAnswer { events: L2ChunkEvent[]; skip_reason?: string; facts?: L2Fact[] }
 export interface ArchLink { architecture_refs: string[]; architecture_level: ArchitectureNodeKind; change_kind: ArchitectureChangeKind; confidence: number }
 export type ArchLinkAnswer = { links: ArchLink[] } | { no_fit: true; reason: string };
@@ -35,6 +37,8 @@ export interface MaintenanceCard {
   lease?: { token: string; owner: string; until: string; model?: string; profile?: ClientExecution; inline_token_budget?: number }; attempts: number; rejections: number;
   inline_receipt?: { event_id: string; lease_hash: string };
   inline_skips?: number; inline_retry_after?: string;
+  /** sha256 of the lease token that already used its one format retry. */
+  format_retry_lease?: string;
   quality_next_card_id?: string;
   created_at: string; updated_at: string; requested_at?: string; accepted_at?: string; result?: MaintenanceAnswer;
 }
@@ -52,6 +56,14 @@ export interface MaintenanceLogEntry {
   harness: string; model?: string; profile: ClientExecution; via: "offer" | "direct" | "worker";
   outcome: "leased" | "loaded" | "accepted" | "rejected" | "released" | "expired" | "superseded" | "merge_failed" | "offered";
   reason_code?: MaintenanceRejectCode; detail?: string; est_tokens: number; answer_chars: number;
+  /** Rejections: the specific rule that failed and whether the client was offered one retry on the same lease. */
+  rule?: string; retryable?: boolean;
+  /** Leases claimed by an owner-requested drain (batch next); not counted against the daily automatic-card caps. */
+  requested_drain?: boolean;
+  /** Accepted entries: lossless server-side repairs applied to the answer. */
+  repairs?: MaintenanceRepair[];
+  /** Client that opened the turn (platform plus optional agent), recorded on in-turn leases. */
+  client?: string;
 }
 
 export interface MaintenanceConfig {
@@ -59,6 +71,12 @@ export interface MaintenanceConfig {
   offer_style?: "optional" | "delegate_request";
   daily_card_cap: number; daily_est_token_cap: number; inline_every_n_turns: number;
   delegate_min_interval_s: number; heavy_turn_chars: number; cross_project: boolean; opted_out_projects: string[];
+  /** First in-turn card may fall back to a backed-off card only while it has fewer unsubmitted in-turn leases than this. */
+  inline_fallback_max_skips: number;
+  /** A client with at least this many unsubmitted in-turn leases and no accepted card in the window gets no cards. */
+  client_no_submit_min_unsubmitted: number; client_no_submit_window_days: number;
+  /** A blocked client still receives one probe card per interval so it can recover. */
+  client_probe_interval_h: number;
 }
 export interface ContinuityOfferState { committed_turns_since_offer: number; last_offer_at: string | null }
 export interface MaintenanceDispatch {
@@ -69,6 +87,16 @@ export interface MaintenanceOfferState {
   day: string; cards_offered: number; est_tokens_offered: number;
   by_continuity: Record<string, ContinuityOfferState>;
   last_dispatches?: MaintenanceDispatch[];
+  /** Cards and tokens of owner-requested drains today (batch next); counted apart from cards_offered and not capped daily. */
+  requested_cards?: number; requested_est_tokens?: number;
+  /** Last probe card issued to a client blocked for never submitting (client key -> ISO time). Survives the daily reset. */
+  client_probes?: Record<string, string>;
+  opportunities?: MaintenanceOpportunity[];
+}
+export interface MaintenanceOpportunity extends MaintenanceDispatch {
+  event_id: string; branch_id: string; started_at: string; source_window_since: string;
+  incoming_source_tokens: number; pending_source_tokens: number; pending_sources: number; parent_jobs: number;
+  allowance: { limit: number; totalTokens: number; timeMs: number };
 }
 export interface MaintenanceOfferTurn {
   ingested: boolean; projectId?: string | null; assistantChars: number; toolSummaryChars: number; continuityId: string;
@@ -79,7 +107,16 @@ export interface MaintenanceOffer {
 }
 export type CardDraft = Pick<MaintenanceCard, "key" | "kind" | "account_id" | "project_id" | "fingerprint" | "input" | "allowed_refs"> &
   Partial<Pick<MaintenanceCard, "parent_job_id" | "chunk" | "branch_id">> & { requested?: boolean };
-export type CardValidationResult = { ok: true; normalized: MaintenanceAnswer } | { ok: false; code: MaintenanceRejectCode; detail: string };
+/** A lossless server-side fix applied before acceptance (logged on the accepted entry). */
+export type MaintenanceRepair = { rule: "event_ref_from_inline_evidence" | "event_ref_from_kept_fact"; event: number; ref: string } |
+  /** A quote that differed from its source only by whitespace, quote/dash style, ellipsis or markdown escapes, replaced by the exact source text. */
+  { rule: "quote_from_source"; fact: number; ref: string; field: string };
+/**
+ * fixable = a format or length problem the client can correct without new evidence (retry once per lease);
+ * content problems (quotes, speaker, dropped facts, refs outside the card, duplicates) are never fixable.
+ */
+export type CardValidationResult = { ok: true; normalized: MaintenanceAnswer; repairs?: MaintenanceRepair[] } |
+  { ok: false; code: MaintenanceRejectCode; detail: string; rule?: string; fixable?: boolean };
 export type ApplyResult = { ok: true } | { ok: false; code: MaintenanceRejectCode; detail: string };
 export type MaintenanceReadonly<T> = T extends object ? { readonly [K in keyof T]: MaintenanceReadonly<T[K]> } : T;
 export interface MaintenanceGeneratorContext {

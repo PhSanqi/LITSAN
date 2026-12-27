@@ -54,6 +54,12 @@ EN: All evaluation and optimization must follow `docs/retrieval-tkp-evaluation-s
 
 中文：所有评价与优化必须遵守 `docs/retrieval-tkp-evaluation-standard.md`。Grounding safety 是硬约束，其次才优化检索质量与重复性；建设性多样性不得补偿事实错误或 Critical Recall 失败。
 
+## Pull-on-demand amendment (2026-12-17) / 按需拉取修订（2026-12-17）
+
+EN: Observed failure mode: pushing context into every turn (a mandatory `litsan_context` call of ~33 KB brief per task on the live `memhub` project, plus a ~17–20 KB maintenance card claimed inside the user's turn) crowded the host context and diluted the agent's attention, while the card backlog still grew (481 pending, oldest 51 days). The pipeline above is unchanged; what changes is who triggers it and how its result is packed. (1) Storage stays passive: recorders write L1 every turn. (2) Retrieval is agent-initiated: nothing is preloaded; the agent calls `litsan_context` only when the past matters. (3) Packing defaults to `detail=index`: the same Admission/TKP result returned as a map of loadable refs, titles, event headings and one-line facts (5.6 KB for the same query); `brief`/`full` stay available. (4) Maintenance cards leave the user's turn and are drained by a pull-only background client (`scripts/card-worker.mjs`). No new Admission/TKP policy family is added, so the freeze rule below still holds.
+
+中文：已观察到的失败模式：每轮主动推送上下文（线上 `memhub` 项目每个任务一次约 33 KB 的强制 `litsan_context` brief，外加在用户回合内领取的约 17–20 KB 维护卡）挤占宿主上下文、分散注意力，而卡片积压仍在增长（481 张待处理，最老 51 天）。上面的主链不变，改变的是由谁触发、结果如何打包。(1) 存储保持被动：recorder 每轮写入 L1。(2) 检索由 Agent 发起：不预加载，只在需要过去信息时调用 `litsan_context`。(3) 打包默认 `detail=index`：同一 Admission/TKP 结果以可加载引用、标题、事件标题和一行事实的目录形式返回（同一查询 5.6 KB）；`brief`/`full` 仍可用。(4) 维护卡移出用户回合，由只拉取的后台客户端（`scripts/card-worker.mjs`）处理。未新增 Admission/TKP policy family，下面的冻结规则仍然有效。
+
 ## Freeze rule / 冻结规则
 
 EN: Until semantic-task and public-benchmark evidence shows a concrete failure mode, do not add a new Admission/TKP policy family. Fixes should target demonstrated failure modes and preserve this minimal pipeline unless evidence requires an architectural change.

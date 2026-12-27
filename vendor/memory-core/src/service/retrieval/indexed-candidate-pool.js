@@ -60,11 +60,12 @@ export class IndexedCandidatePool {
             const vectorPool = this.retrievalVectorPoolSize(layer, input.config);
             const keywordPool = this.retrievalKeywordPoolSize(layer, input.config);
             if (queryVector) {
+                const embeddingModel = this.deps.embedder?.config?.model;
                 if (layer === "L1") {
-                    addRoute(() => this.searchTraceVectorRoutes(queryVector, filter, vectorPool, input.compiledQuery, input.config));
+                    addRoute(() => this.searchTraceVectorRoutes(queryVector, filter, vectorPool, input.compiledQuery, input.config, embeddingModel));
                 }
                 else {
-                    addRoute(() => this.deps.repos.memories.searchVectorIds(queryVector, "vec", filter, vectorPool));
+                    addRoute(() => this.deps.repos.memories.searchVectorIds(queryVector, "vec", filter, vectorPool, embeddingModel ? { embeddingModel } : {}));
                 }
             }
             if (input.compiledQuery.ftsMatch) {
@@ -119,13 +120,16 @@ export class IndexedCandidatePool {
             return false;
         return !currentAgentId || normalizeAgentId(sourceAgentId) !== normalizeAgentId(currentAgentId);
     }
-    searchTraceVectorRoutes(queryVector, filter, vectorPool, compiledQuery, config) {
+    searchTraceVectorRoutes(queryVector, filter, vectorPool, compiledQuery, config, embeddingModel) {
         const tags = config.tagFilter === "off" ? [] : compiledQuery.tags;
+        const modelOpt = embeddingModel ? { embeddingModel } : {};
         const search = (anyOfTags) => {
             const summary = this.deps.repos.memories.searchVectorIds(queryVector, "vec_summary", filter, vectorPool, {
+                ...modelOpt,
                 anyOfTags
             });
             const action = this.deps.repos.memories.searchVectorIds(queryVector, "vec_action", filter, vectorPool, {
+                ...modelOpt,
                 anyOfTags
             });
             return [...summary, ...action];
@@ -135,7 +139,7 @@ export class IndexedCandidatePool {
         const tagged = search(tags);
         if (tagged.length > 0 || config.tagFilter === "on")
             return tagged;
-        return this.deps.repos.memories.searchVectorIds(queryVector, "vec_summary", filter, vectorPool);
+        return this.deps.repos.memories.searchVectorIds(queryVector, "vec_summary", filter, vectorPool, modelOpt);
     }
     isMemoryReadyForRetrieval(memory) {
         const processing = this.deps.repos.processing.get(memory.id);

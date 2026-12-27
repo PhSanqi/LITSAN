@@ -21,7 +21,7 @@ import { serveHttp, webRoutePath } from '../dist/gateway-http.js';
 import { resolveCloudflareAccessIssuer } from '../dist/cloudflare.js';
 import { LocalMemoryRestClient } from '../dist/local-memory-client.js';
 import { addAccount } from '../dist/auth.js';
-import { inlineCardContext, portableAgentGuidance } from '../dist/shell/recorders/inline-card.js';
+import { inlineCardContext, memoryPointer, portableAgentGuidance } from '../dist/shell/recorders/inline-card.js';
 import { installSnippet } from '../dist/shell/recorders/install.js';
 import { configPath } from '../dist/shell/recorders/config.js';
 import { Recorder } from '../dist/shell/recorders/state.js';
@@ -178,10 +178,11 @@ test('installed legacy CLI aliases preserve stdout and suppress notices for hook
   });
 
 test('hook snippets and injected guidance use new names with one cached-client clause per message', () => {
-  for (const message of [inlineCardContext('l1_fixture'), portableAgentGuidance()]) {
+  for (const message of [inlineCardContext('l1_fixture'), portableAgentGuidance(), memoryPointer('alpha')]) {
     assert.equal(message.split(legacyToolGuidance).length, 2);
     assert.match(message, /litsan_card/);
   }
+  assert.match(portableAgentGuidance(), /do not call litsan_card/); assert.doesNotMatch(portableAgentGuidance(), /for each user turn[^.]*litsan_context/i);
   assert.match(inlineCardContext('l1_fixture'), /litsan card --json-args/);
   for (const harness of ['claude', 'codex', 'codex-inline', 'gemini', 'cursor', 'copilot']) {
     const snippet = installSnippet(harness); assert.match(snippet, /litsan/); assert.doesNotMatch(snippet, /memhub hook|systemctl/);

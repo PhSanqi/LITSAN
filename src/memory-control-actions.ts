@@ -3,7 +3,7 @@ import type { ProjectReader, ProjectWriter } from "./core/ports/projects.js";
 import type { MemoryViewerReader, MemoryViewerWriter } from "./core/ports/memory.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { setAccountRole, type listAccounts } from "./auth.js";
-import { setDistillationConfig, retryDistillationJob, retireDistillationMemory, listDistillationJobs, type DistillationJob } from "./distillation-jobs.js";
+import { setDistillationConfig, retryDistillationJob, retireDistillationMemory, readDistillationJobsSnapshot, type DistillationJob } from "./distillation-jobs.js";
 import { createHash } from "node:crypto";
 import type { NodeFlagsArtifact } from "./contracts/project-model.js";
 import { markRequested, queueStatus, type MaintenanceDeps } from "./maintenance-control.js";
@@ -227,7 +227,7 @@ export async function handleMemoryControlAction(input: {
           }
           if (action === "delete-memory" || action === "archive-memory" || action === "archive-skill") {
             const operation = action === "delete-memory" ? "deleted" : "archived";
-            const revisions = (await listDistillationJobs(stateRoot, runtime.accountId, true)).filter((job) =>
+            const revisions = (await readDistillationJobsSnapshot(stateRoot, runtime.accountId, true)).filter((job) =>
               job.status === "completed" && job.result_id === id);
             const pending = revisions.some((job) => job.result_retirement === "pending" &&
               (!job.result_retirement_operation || job.result_retirement_operation === operation));

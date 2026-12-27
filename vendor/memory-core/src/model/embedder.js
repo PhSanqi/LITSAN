@@ -127,7 +127,8 @@ class HttpEmbedder {
             const extractor = await ensureLocalExtractor(model);
             const vectors = [];
             for (const text of texts) {
-                const result = await extractor(text, { pooling: "mean", normalize: false });
+                const inputText = formatLocalEmbeddingInput(model, text, role);
+                const result = await extractor(inputText, { pooling: "mean", normalize: false });
                 if (!result.data) {
                     throw new Error("local embedding extractor returned no data");
                 }
@@ -288,6 +289,25 @@ class HttpEmbedder {
             metadata: { role }
         });
     }
+}
+const LOCAL_EMBEDDING_MAX_CHARS = 6_000;
+function capLocalEmbeddingText(text) {
+    const value = String(text ?? "");
+    if (value.length <= LOCAL_EMBEDDING_MAX_CHARS)
+        return value;
+    const headLen = 2_000;
+    const tailLen = LOCAL_EMBEDDING_MAX_CHARS - headLen - 5;
+    return `${value.slice(0, headLen)}\n…\n${value.slice(-tailLen)}`;
+}
+export function formatLocalEmbeddingInput(model, text, role) {
+    const value = capLocalEmbeddingText(text);
+    if (!/\b(?:multilingual-)?e5(?:-|$)/i.test(String(model ?? ""))) {
+        return value;
+    }
+    if (/^\s*(?:query|passage)\s*:/i.test(value)) {
+        return value;
+    }
+    return `${role === "query" ? "query" : "passage"}: ${value}`;
 }
 async function ensureLocalExtractor(model) {
     if (localExtractorPromise && localExtractorModel === model) {

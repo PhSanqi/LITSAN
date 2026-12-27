@@ -4,16 +4,25 @@ import { isRecord } from "../../utils/json.js";
 import { clip } from "../../utils/text.js";
 const EMBEDDING_RETRY_BASE_BACKOFF_MS = 60_000;
 const EMBEDDING_RETRY_MAX_BACKOFF_MS = 60 * 60_000;
+const EMBEDDING_TEXT_MAX_CHARS = 6_000;
+function capEmbeddingSourceText(text) {
+    const value = String(text ?? "");
+    if (value.length <= EMBEDDING_TEXT_MAX_CHARS)
+        return value;
+    const headLen = 2_000;
+    const tailLen = EMBEDDING_TEXT_MAX_CHARS - headLen - 5;
+    return `${value.slice(0, headLen)}\n…\n${value.slice(-tailLen)}`;
+}
 export function embeddingTextForMemory(memory) {
     const trace = traceMetaFromMemory(memory);
     if (trace) {
-        return [trace.summary, trace.reflection ?? ""]
+        return capEmbeddingSourceText([trace.summary, trace.reflection ?? ""]
             .filter(Boolean)
-            .join("\n");
+            .join("\n"));
     }
     if (memory.memoryLayer === "Skill" && skillMetaFromMemory(memory))
-        return retrievalDocumentForMemory(memory);
-    return memory.memoryValue;
+        return capEmbeddingSourceText(retrievalDocumentForMemory(memory));
+    return capEmbeddingSourceText(memory.memoryValue);
 }
 export function traceSummaryEmbeddingText(memory) {
     const span = isRecord(memory.properties.internal_info.span)
@@ -89,7 +98,9 @@ export function updateMemoryVectorField(memory, vectorField, vector, input) {
             ...memory.properties,
             internal_info: { ...memory.properties.internal_info, ...nextInternal }
         },
-        updatedAt: input.updatedAt
+        // Embedding generation/retry is index maintenance, not a content edit;
+        // preserve memory.updatedAt so recency decay and L2 fresh-L1 watermarks stay accurate.
+        updatedAt: memory.updatedAt ?? input.updatedAt
     };
     return attachMemoryVector(updated, {
         vectorField,

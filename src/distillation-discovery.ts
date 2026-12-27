@@ -11,7 +11,7 @@ import {
   enqueueDistillationJob,
   enqueueGlobalStateDistillationJob,
   getDistillationConfig,
-  listDistillationJobs
+  readDistillationJobsSnapshot
 } from "./distillation-jobs.js";
 import { globalStateAdmission } from "./global-state.js";
 
@@ -63,10 +63,10 @@ export async function discoverDistillationJobs(input: {
   const configKey = JSON.stringify(config);
   const branchAware = await hasWorkstreamProjects(input.stateRoot, input.accountId);
   const prior = successfulScans.get(scanKey);
-  const pendingOrExpiredLease = (job: Awaited<ReturnType<typeof listDistillationJobs>>[number]) =>
+  const pendingOrExpiredLease = (job: Awaited<ReturnType<typeof readDistillationJobsSnapshot>>[number]) =>
     job.status === "pending" ||
     (job.status === "leased" && Boolean(job.leased_until) && Date.parse(job.leased_until!) <= scanTime);
-  const activeOrMalformedLease = (job: Awaited<ReturnType<typeof listDistillationJobs>>[number]) =>
+  const activeOrMalformedLease = (job: Awaited<ReturnType<typeof readDistillationJobsSnapshot>>[number]) =>
     job.status === "leased" &&
     (!job.leased_until || !Number.isFinite(Date.parse(job.leased_until)) || Date.parse(job.leased_until) > scanTime);
 
@@ -102,7 +102,7 @@ export async function discoverDistillationJobs(input: {
 
   const stats = await captureIndexStats(input.stateRoot, input.accountId);
   const unIngested = await listCaptureIndexEntries(input.stateRoot, input.accountId, { completeOnly: true, ingested: false });
-  const jobs = await listDistillationJobs(input.stateRoot, input.accountId);
+  const jobs = await readDistillationJobsSnapshot(input.stateRoot, input.accountId);
   const report: DiscoveryReport = {
     auto_enabled: config.auto_enabled,
     auto_since: config.auto_since ?? null,
@@ -138,6 +138,11 @@ export async function discoverDistillationJobs(input: {
     job.evidence_refs.map((ref) => `${job.project_id ?? ""}\0${ref}`)
   ));
   const usedEvidenceRefs = new Set(jobs.filter((job) => job.target === "l2").flatMap((job) => job.evidence_refs));
+  // Explicit user governance confirmation L1 turns consumed by litsan_memory action=execute
+  // (completed L3/L4 direct replacements) are administrative approvals, not distillable project/global turns.
+  const confirmationL1Refs = new Set(jobs.filter((job) =>
+    (job.target === "l3" || job.target === "l4") && job.status === "completed" && job.result_kind === job.target
+  ).flatMap((job) => job.evidence_refs.filter((ref) => ref.startsWith("l1:"))));
   const completedGlobalEvidenceRefs = new Set(jobs.filter((job) =>
     job.target === "global_state" && job.status === "completed" && job.result_kind === "global_state"
   ).flatMap((job) =>
@@ -170,8 +175,15 @@ export async function discoverDistillationJobs(input: {
       report.skipped_relation += 1;
       continue;
     }
+    if (skip === "automation_noise") {
+      continue;
+    }
     if (skip === "empty_text") {
       report.unresolved += 1;
+      continue;
+    }
+    if (confirmationL1Refs.has(`l1:${event.event_id}`)) {
+      report.skipped_relation += 1;
       continue;
     }
     const resolution = await resolveCaptureProject(event, async (hint) => {
@@ -284,7 +296,7 @@ export async function discoverDistillationJobs(input: {
   // snapshot. A caller must be able to distinguish newly queued work from
   // an idle queue without issuing a second, potentially failing MCP call.
   if (input.enqueue) {
-    const currentJobs = await listDistillationJobs(input.stateRoot, input.accountId);
+    const currentJobs = await readDistillationJobsSnapshot(input.stateRoot, input.accountId);
     report.pending_jobs = currentJobs.filter(pendingOrExpiredLease).length;
     report.leased_jobs = currentJobs.filter(activeOrMalformedLease).length;
     report.failed_jobs = currentJobs.filter((job) => job.status === "failed").length;
@@ -304,8 +316,8 @@ export async function discoverDistillationJobs(input: {
 async function finalizeDiscoveryReport(
   report: DiscoveryReport,
   input: Parameters<typeof discoverDistillationJobs>[0],
-  pendingOrExpiredLease: (job: Awaited<ReturnType<typeof listDistillationJobs>>[number]) => boolean,
-  activeOrMalformedLease: (job: Awaited<ReturnType<typeof listDistillationJobs>>[number]) => boolean,
+  pendingOrExpiredLease: (job: Awaited<ReturnType<typeof readDistillationJobsSnapshot>>[number]) => boolean,
+  activeOrMalformedLease: (job: Awaited<ReturnType<typeof readDistillationJobsSnapshot>>[number]) => boolean,
   scanKey: string,
   watermark: string,
   configKey: string,
@@ -313,7 +325,7 @@ async function finalizeDiscoveryReport(
   nextScanAt: number
 ): Promise<DiscoveryReport> {
   if (input.enqueue) {
-    const currentJobs = await listDistillationJobs(input.stateRoot, input.accountId);
+    const currentJobs = await readDistillationJobsSnapshot(input.stateRoot, input.accountId);
     report.pending_jobs = currentJobs.filter(pendingOrExpiredLease).length;
     report.leased_jobs = currentJobs.filter(activeOrMalformedLease).length;
     report.failed_jobs = currentJobs.filter((job) => job.status === "failed").length;

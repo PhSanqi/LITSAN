@@ -157,7 +157,8 @@ async function runContextDietTests() {
       name: 'litsan_context',
       arguments: {
         query: 'architecture contracts and runtime safety constraints',
-        project: 'memhub'
+        project: 'memhub',
+        detail: 'brief'
       }
     });
 
@@ -171,6 +172,21 @@ async function runContextDietTests() {
     );
 
     const briefData = JSON.parse(briefJsonText);
+
+    // Pull-on-demand: without detail the same retrieval comes back as a compact index.
+    const indexRes = await client.callTool({
+      name: 'litsan_context',
+      arguments: { query: 'architecture contracts and runtime safety constraints', project: 'memhub' }
+    });
+    const indexText = indexRes.content[0].text;
+    const indexData = JSON.parse(indexText);
+    console.log(`Default (index) response size: ${Buffer.byteLength(indexText, 'utf8')} bytes`);
+    assert.equal(indexData.mode, 'index', 'litsan_context defaults to detail=index');
+    assert.equal(indexData.resolvedProjectId, briefData.resolvedProjectId);
+    assert(Array.isArray(indexData.entries) && indexData.entries.length > 0, 'index lists entries');
+    assert(indexData.entries.every(entry => typeof entry.ref === 'string' && typeof entry.layer === 'string'), 'every index entry has a ref and layer');
+    assert.equal(indexData.turnKnowledgePlan, undefined, 'index does not pack the knowledge plan');
+    assert(Buffer.byteLength(indexText, 'utf8') < briefBytes, 'index is smaller than brief');
 
     // Progressive disclosure omitted in brief
     assert.equal(briefData.progressiveDisclosure, undefined, 'progressiveDisclosure must be omitted in brief mode');

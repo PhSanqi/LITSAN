@@ -234,6 +234,7 @@ async function projectPayload() {
     const listed = (await client.listTools()).tools;
     // Compare tool schema/description fingerprints.
     for (const tool of listed) {
+      if (process.env.PRINT_TOOL_CONTRACTS === '1') { console.log('CONTRACT', tool.name, createHash('sha256').update(JSON.stringify([tool.description, tool.inputSchema])).digest('hex')); continue; }
       assert.equal(createHash('sha256').update(JSON.stringify([tool.description, tool.inputSchema])).digest('hex'), contracts[tool.name], tool.name);
     }
   } finally { await client.close(); await server.close(); runtime.dispose(); }
@@ -336,6 +337,6 @@ async function skillFanoutConvergence() {
 }
 
 // Fingerprints include Global State and the quiet-mode in-turn maintenance contract.
-const contracts = {"litsan_result":"f9305484ea46c0de03a826d942b73875eab60d09b70e45f6b82a4dc54dad7078","litsan_turn":"6698f0cdb8950b35bee6e321ff0f3ca0de2a26dc76d478e64cd8ea7f5cae396c","litsan_context":"3f85a6da6098fd51e5eb8c3b788a90dc761241f3268a523b31bfa221cf490b42","litsan_memory":"2b96c2dceae874987fa865bb617cf041d16b5c608f77cf0ae1db93d594a3f6a1","litsan_branch":"af78d19b19d40cbc6e3d077a5bf7a77d6da719b3a940330231d81fe9e93eaddb","litsan_skill":"9729d68509cce3658428ae3eb52f78a7a637180daee642ecd4b533c2da2f3f13","litsan_distill":"ec4010e13001084a46c745e2b092aed78fe5553d3df02de0ff77c2b8d8d47658","litsan_card":"749f6e13b4c9755af097ebe7074554f0daafb0f23937ee1f4da35b3d8e5c5bbb","litsan_project_list":"454fbe81a358f02b75b9dbaa010e3dcd669ef19be4844009275f246f5bdc2c54","litsan_todo":"6fd497fb4ee76885d4c7194d9359613e4a8322d4e7c4d8b4e4b4f504aa06f138","litsan_project_manage":"bbe854ecac70a9a28ca0b9f428caaeff966a59d3168fffdc0a88e557be4041b9","litsan_project":"46e8708825c859d271c0fb6fb0383d81f80619d08f2b0bb825f7054ce2a53405"};
+const contracts = {"litsan_result":"f9305484ea46c0de03a826d942b73875eab60d09b70e45f6b82a4dc54dad7078","litsan_turn":"362cc24ebb668a5a8b9e7ed07eb70f8619c195309af18a1393705cd2e28e39b2","litsan_context":"33dd96989fa44231d9096db5216a26bf1375fa278121fbbdd7ee101f7b2563bf","litsan_memory":"517751f2c805f10580299cf6c69ba6d14cbf40cd44ed62217bc81264fc088332","litsan_branch":"af78d19b19d40cbc6e3d077a5bf7a77d6da719b3a940330231d81fe9e93eaddb","litsan_skill":"9729d68509cce3658428ae3eb52f78a7a637180daee642ecd4b533c2da2f3f13","litsan_distill":"ec4010e13001084a46c745e2b092aed78fe5553d3df02de0ff77c2b8d8d47658","litsan_card":"840dca2bdd41de510b407cb1d57a3424756dc86bea84053d8847f439e0e7c955","litsan_project_list":"454fbe81a358f02b75b9dbaa010e3dcd669ef19be4844009275f246f5bdc2c54","litsan_todo":"6fd497fb4ee76885d4c7194d9359613e4a8322d4e7c4d8b4e4b4f504aa06f138","litsan_project_manage":"bbe854ecac70a9a28ca0b9f428caaeff966a59d3168fffdc0a88e557be4041b9","litsan_project":"46e8708825c859d271c0fb6fb0383d81f80619d08f2b0bb825f7054ce2a53405"};
 await registryCache(); await architectureCache(); await pureCaptureReads(); await transport(); await discovery(); await projectPayload(); await skillFanoutConvergence();
 console.log('phase2-performance: ok');

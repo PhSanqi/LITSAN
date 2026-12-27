@@ -1,3 +1,4 @@
+import { resolveEffectiveStatus } from "./effective-status.js";
 import type { AccountId, UserId } from "./contracts/identity.js";
 import type { ProjectReader } from "./core/ports/projects.js";
 import type { MemoryViewerReader } from "./core/ports/memory.js";
@@ -6,8 +7,8 @@ import type { ProjectTimelineBranch } from "./contracts/project-map.js";
 import { readBranchDraft } from "./branch-drafts.js";
 import { TIMELINE_DIGEST_KEY, timelineDigest, timelineEventHash } from "./core/maintenance/timeline-digest.js";
 import { stat } from "node:fs/promises";
-import { join, resolve } from "node:path";
-import { getDistillationConfig, listDistillationJobs, type DistillationJob } from "./distillation-jobs.js";
+import { join } from "node:path";
+import { getDistillationConfig, listJobSummaries, readDistillationJobsSnapshot } from "./distillation-jobs.js";
 import { getMaintenanceConfig, readMaintenanceLog, readMaintenanceOfferState } from "./maintenance-store.js";
 import { queueStatus } from "./maintenance-control.js";
 import { captureIndexStats } from "./capture.js";
@@ -57,16 +58,7 @@ export interface MemoryControlRequest {
   includeIncomplete?: boolean;
 }
 
-type ControlPlaneJob = Omit<DistillationJob, "evidence" | "result_content"> & {
-  evidence_count: number;
-};
-
-interface JobSummaryCacheEntry {
-  fingerprint: string;
-  items: ControlPlaneJob[];
-}
-
-const jobSummaryCache = new Map<string, JobSummaryCacheEntry>();
+type ControlPlaneJob = Awaited<ReturnType<typeof listJobSummaries>>[number];
 
 export async function readMemoryControlData(input: MemoryControlRequest): Promise<unknown> {
   switch (input.kind) {
@@ -237,7 +229,7 @@ async function overviewPayload(input: MemoryControlRequest): Promise<unknown> {
 
 async function globalStatePayload(input: MemoryControlRequest): Promise<unknown> {
   if (input.projectId) return { items: [], total: 0, account_scoped: true };
-  const current = latestCompletedGlobalState(await listDistillationJobs(input.stateRoot, input.runtime.accountId, true));
+  const current = latestCompletedGlobalState(await readDistillationJobsSnapshot(input.stateRoot, input.runtime.accountId, true));
   if (!current?.result_content || !current.result_id) return { items: [], total: 0, account_scoped: true };
   return {
     items: [{
@@ -770,31 +762,10 @@ async function processingPayload(input: MemoryControlRequest): Promise<unknown> 
 }
 
 async function listControlPlaneJobs(stateRoot: string, accountId: string): Promise<ControlPlaneJob[]> {
-  const root = resolve(stateRoot);
-  const path = join(root, "distillation", "jobs.json");
-  let fingerprint = "missing";
-  try {
-    const info = await stat(path);
-    fingerprint = `${info.ino}:${info.size}:${info.mtimeMs}`;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
-  }
-
-  const cacheKey = `${root}:${accountId}`;
-  const cached = jobSummaryCache.get(cacheKey);
-  if (cached?.fingerprint === fingerprint) return cached.items;
-
-  const jobs = await listDistillationJobs(stateRoot, accountId);
-  const items = jobs.map((job) => {
-    const { evidence: _evidence, result_content: _resultContent, ...rest } = job;
-    return {
-      ...rest,
-      evidence_refs: [...job.evidence_refs],
-      evidence_count: job.evidence_refs.length
-    };
-  });
-  jobSummaryCache.set(cacheKey, { fingerprint, items });
-  return items;
+  const jobs = await listJobSummaries(stateRoot, accountId);
+  const now = Date.now();
+  for (const job of jobs) job.status = resolveEffectiveStatus(job.status, job.leased_until, now);
+  return jobs;
 }
 
 function overviewProjectItems(projects: ProjectDescriptor[]): Record<string, unknown>[] {

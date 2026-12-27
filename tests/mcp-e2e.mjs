@@ -1508,7 +1508,7 @@ async function testHttp(memoryPort) {
 
       const longContext = JSON.parse((await client.callTool({
         name: "litsan_context",
-        arguments: { query: "__long_context_probe__", project: "alpha", limit: 1 }
+        arguments: { detail: "brief", query: "__long_context_probe__", project: "alpha", limit: 1 }
       })).content[0].text);
       const longContextItem = longContext.globalMemory.find((item) => item.id === "long-context-probe");
       assert.ok(longContextItem);
@@ -1734,12 +1734,12 @@ async function exerciseClient(client, conversationId, stateRoot) {
 
   let branchContext = JSON.parse((await client.callTool({
     name: "litsan_context",
-    arguments: { query: "继续", project: "alpha" }
+    arguments: { detail: "brief", query: "继续", project: "alpha" }
   })).content[0].text);
   assert.equal(branchContext.branchContext, null);
   branchContext = JSON.parse((await client.callTool({
     name: "litsan_context",
-    arguments: { query: "继续", project: "alpha", branch: webBranch.branchId }
+    arguments: { detail: "brief", query: "继续", project: "alpha", branch: webBranch.branchId }
   })).content[0].text);
   assert.equal(branchContext.branchContext.branchId, webBranch.branchId);
   assert.equal(branchContext.branchContext.source, "explicit");
@@ -1756,7 +1756,7 @@ async function exerciseClient(client, conversationId, stateRoot) {
   assert.equal(branchListWithClosed.branches.find((branch) => branch.branchId === webBranch.branchId).status, "closed");
   const closedBranchContext = await client.callTool({
     name: "litsan_context",
-    arguments: { query: "继续", project: "alpha", branch: webBranch.branchId }
+    arguments: { detail: "brief", query: "继续", project: "alpha", branch: webBranch.branchId }
   });
   assert.equal(closedBranchContext.isError, true);
   await client.callTool({
@@ -1785,7 +1785,7 @@ async function exerciseClient(client, conversationId, stateRoot) {
   assert.equal(addedTodo.pending_count, baselinePendingCount + 1);
   const contextWithRelevantTodo = JSON.parse((await client.callTool({
     name: "litsan_context",
-    arguments: { query: "dedicated MCP todo lifecycle", project: "ALPHA" }
+    arguments: { detail: "brief", query: "dedicated MCP todo lifecycle", project: "ALPHA" }
   })).content[0].text);
   const alphaCandidateWithTodo = contextWithRelevantTodo.projectCandidates.find((project) => project.project === "alpha");
   assert.ok(alphaCandidateWithTodo);
@@ -1864,7 +1864,7 @@ async function exerciseClient(client, conversationId, stateRoot) {
   assert.match(conflictingTodoScope.content[0].text, /project\/workspace conflict/);
   const unresolved = JSON.parse((await client.callTool({
     name: "litsan_context",
-    arguments: { query: "continue the ALPHAE work", project: "alphae", conversation_id: conversationId + "-unknown" }
+    arguments: { detail: "brief", query: "continue the ALPHAE work", project: "alphae", conversation_id: conversationId + "-unknown" }
   })).content[0].text);
   assert.equal(unresolved.resolvedProjectId, null);
   assert.equal(unresolved.recallScope, "global_only");
@@ -1914,14 +1914,14 @@ async function exerciseClient(client, conversationId, stateRoot) {
   assert.match(replayedAuthorization.content[0].text, /invalid or already-used project authorization/);
   const updatedList = JSON.parse((await client.callTool({ name: "litsan_project_list", arguments: { query: "alpha" } })).content[0].text);
   assert.match(updatedList.projects.find((project) => project.project === "alpha")?.description ?? "", /integration tests/);
-  const context = await client.callTool({ name: "litsan_context", arguments: { query: "continue", conversation_id: conversationId } });
+  const context = await client.callTool({ name: "litsan_context", arguments: { detail: "brief", query: "continue", conversation_id: conversationId } });
   const capsule = JSON.parse(context.content[0].text);
   assert.equal(capsule.resolvedProjectId, null);
   assert.equal(capsule.globalMemory.length, 1);
   assert.equal(capsule.projectMemory.length, 0);
   const explicitContext = JSON.parse((await client.callTool({
     name: "litsan_context",
-    arguments: { query: "continue", project: "alpha", workspace_project: "alpha", conversation_id: conversationId }
+    arguments: { detail: "brief", query: "continue", project: "alpha", workspace_project: "alpha", conversation_id: conversationId }
   })).content[0].text);
   assert.equal(explicitContext.resolvedProjectId, "alpha");
   assert.equal(explicitContext.projectMemory.length, 1);
@@ -2119,7 +2119,7 @@ async function exerciseClient(client, conversationId, stateRoot) {
 
   const continuityContext = JSON.parse((await client.callTool({
     name: "litsan_context",
-    arguments: { query: "continue", conversation_id: conversationId, continuity_id: conversationId }
+    arguments: { detail: "brief", query: "continue", conversation_id: conversationId, continuity_id: conversationId }
   })).content[0].text);
   assert.equal(continuityContext.resolvedProjectId, null);
 

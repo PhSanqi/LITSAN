@@ -8,9 +8,9 @@ import { distillationContract } from "./distillation-contract.js";
 import {
   assertActiveDistillationLease,
   completeDistillationJob,
+  findDistillationJob,
   getDistillationConfig,
   leaseDistillationJob,
-  listDistillationJobs,
   renewDistillationJobLease,
   type DistillationJob
 } from "./distillation-jobs.js";
@@ -95,8 +95,7 @@ export async function nextDistillationControl(input: {
     throw new TypeError("evidence_chunk_chars must be between 10000 and 200000");
   }
   if (input.jobId) {
-    let job = (await listDistillationJobs(stateRoot, runtime.accountId))
-      .find((item) => item.job_id === input.jobId);
+    let job = await findDistillationJob(stateRoot, runtime.accountId, input.jobId);
     if (!job) throw new Error("distillation job not found for account");
     if (input.kind && input.kind !== job.target) {
       throw new Error(`distillation target mismatch: job expects ${job.target}`);
@@ -200,8 +199,7 @@ export async function skipDistillationControl(input: {
   sourceHarness: string;
   leaseToken?: string;
 }) {
-  const job = (await listDistillationJobs(input.stateRoot, input.runtime.accountId))
-    .find((item) => item.job_id === input.jobId);
+  const job = await findDistillationJob(input.stateRoot, input.runtime.accountId, input.jobId);
   if (!job) throw new Error("distillation job not found for account");
   assertActiveDistillationLease(job, input.sourceHarness, input.leaseToken);
   await completeDistillationJob(

@@ -4,7 +4,7 @@ import { open } from "node:fs/promises";
 import { recordingDecision } from "../../core/lifecycle/recording-policy.js";
 import { classify, outsideFences } from "./classify.js";
 import { Recorder } from "./state.js";
-import { inlineCardContext } from "./inline-card.js";
+import { recordedTurnContext, recorderDisabled } from "./inline-card.js";
 
 type HookPayload = { session_id?: string; cwd?: string; prompt?: string; transcript_path?: string; stop_hook_active?: boolean };
 
@@ -79,6 +79,8 @@ export function childEventId(prompt: string): string | undefined {
 export async function claudeHook(event: string, payload: HookPayload, recorder: Recorder): Promise<void> {
   if (!["UserPromptSubmit", "Stop", "SubagentStop"].includes(event)) throw new Error(`Unknown Claude hook: ${event}`);
   if (event === "Stop" && payload.stop_hook_active === true) return;
+  // Headless helpers (the background card worker) must never be recorded as user turns.
+  if (recorderDisabled()) return;
   if (typeof payload.session_id !== "string" || !payload.session_id) throw new Error("Claude hook requires session_id");
   const session = payload.session_id;
   const base = event === "UserPromptSubmit" ? await recorder.base(payload.cwd ?? process.cwd()) : undefined;
@@ -104,7 +106,8 @@ export async function claudeHook(event: string, payload: HookPayload, recorder: 
         const confirmed = result && typeof result === "object" && "event_id" in result && typeof result.event_id === "string" && result.event_id
           ? result.event_id : eventId;
         if (confirmed !== eventId) { state.turn.event_id = confirmed; await recorder.save(session, state); }
-        const context = `${brand.displayName} recorder active: this turn is L1 event ${confirmed}. Do not call litsan_turn open/commit/record yourself; use litsan_turn checkpoint with event_id=${confirmed} only if needed.` + inlineCardContext(confirmed);
+        const context = recordedTurnContext({ eventId: confirmed, firstTurn: state.sequence === 1, project: args.project,
+          notice: `${brand.displayName} recorder active: this turn is L1 event ${confirmed}. Do not call litsan_turn open/commit/record yourself; use litsan_turn checkpoint with event_id=${confirmed} only if needed.` });
         recorder.io.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: context } }) + "\n");
       } else {
         recorder.io.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit",

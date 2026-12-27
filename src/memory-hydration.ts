@@ -14,9 +14,9 @@ import { extractDistilledFactMetadata, factProjectStorageIds, filterFactMetadata
 
 import {
   distillationResultTimestamp,
-  listDistillationJobs,
+  readDistillationJobsSnapshot,
   type DistillationEvidenceItem,
-  type DistillationJob
+  type JobView
 } from "./distillation-jobs.js";
 import { tokenizeRetrievalText } from "./retrieval-ranker.js";
 
@@ -131,7 +131,7 @@ async function hydrateExactRevision(
   memoryId: string,
   revisionId: string
 ): Promise<HydratedMemoryEvidence> {
-  const jobs = await listDistillationJobs(input.stateRoot, input.accountId, true);
+  const jobs = await readDistillationJobsSnapshot(input.stateRoot, input.accountId, true);
   const job = jobs.find((candidate) =>
     candidate.job_id === revisionId &&
     candidate.status === "completed" &&
@@ -195,6 +195,258 @@ export function resetExactRevisionHydrationCacheForTests(): void {
   exactRevisionHydrationCache.clear();
 }
 
+export interface MemoryLoadSliceOptions {
+  section?: string;
+  factId?: string;
+  maxChars?: number;
+  full?: boolean;
+  includeMetadata?: boolean;
+}
+
+export interface MemoryLoadSliceResult {
+  item: HydratedMemoryEvidence;
+  load_view: {
+    partial: boolean;
+    mode: "full" | "section" | "fact" | "bounded";
+    truncated?: boolean;
+    window?: "latest_tail" | "head";
+    total_chars: number;
+    returned_chars: number;
+    matched_sections?: string[];
+    matched_fact?: {
+      fact_id: string;
+      text: string;
+      parent_heading?: string;
+      canonical_time?: unknown;
+      supersedes?: unknown;
+      evidence_refs: string[];
+    };
+    available_sections_count?: number;
+    available_sections?: string[];
+    hint?: string;
+  };
+}
+
+const DEFAULT_SAFE_LOAD_MAX_CHARS = 24_000;
+
+interface MarkdownSection {
+  heading: string;
+  level: number;
+  text: string;
+}
+
+function parseMarkdownSections(content: string): MarkdownSection[] {
+  const lines = content.split(/\r?\n/);
+  const sections: MarkdownSection[] = [];
+  let currentHeading = "";
+  let currentLevel = 0;
+  let buffer: string[] = [];
+  const flush = () => {
+    const text = buffer.join("\n").trim();
+    if (text && currentHeading) {
+      sections.push({ heading: currentHeading, level: currentLevel, text });
+    }
+    buffer = [];
+  };
+  for (const line of lines) {
+    const match = /^(#{1,4})\s+(.+)$/.exec(line.trim());
+    if (match) {
+      flush();
+      currentLevel = match[1]!.length;
+      currentHeading = match[2]!.trim();
+      buffer.push(line);
+      continue;
+    }
+    if (currentHeading) buffer.push(line);
+  }
+  flush();
+  return sections;
+}
+
+function clipChars(text: string, maxChars: number): { text: string; truncated: boolean } {
+  if (text.length <= maxChars) return { text, truncated: false };
+  return { text: `${text.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`, truncated: true };
+}
+
+/**
+ * Bound or selectively slice an already-hydrated memory revision for tool responses.
+ * Prevents oversized L2/L3 documents and internal fact_metadata blobs from flooding
+ * agent context while keeping exact revision provenance intact.
+ */
+export function sliceHydratedMemoryForLoad(
+  hydrated: HydratedMemoryEvidence,
+  options: MemoryLoadSliceOptions = {}
+): MemoryLoadSliceResult {
+  const totalChars = hydrated.content.length;
+  const baseItem: HydratedMemoryEvidence = options.includeMetadata
+    ? { ...hydrated }
+    : (() => {
+        const { fact_metadata: _omit, ...rest } = hydrated;
+        return rest;
+      })();
+
+  const sections = parseMarkdownSections(hydrated.content);
+  const sectionHeadings = sections.filter((s) => s.level >= 2).map((s) => s.heading);
+
+  if (options.factId) {
+    const factId = options.factId.trim();
+    const fact = hydrated.fact_metadata?.facts.find((candidate) => candidate.fact_id === factId);
+    if (!fact) {
+      throw new Error(`fact_id not found in ${hydrated.evidence_ref}: ${factId}`);
+    }
+    const parentHeading = fact.parent_heading?.trim();
+    const parentSection = parentHeading
+      ? sections.find((s) => s.heading.normalize("NFKC").toLocaleLowerCase() === parentHeading.normalize("NFKC").toLocaleLowerCase()) ??
+        sections.find((s) => s.heading.normalize("NFKC").toLocaleLowerCase().includes(parentHeading.normalize("NFKC").toLocaleLowerCase()))
+      : undefined;
+    const rawContent = parentSection ? parentSection.text : `Atomic fact: ${fact.text}`;
+    const limit = Math.max(500, options.maxChars ?? 12_000);
+    const clipped = clipChars(rawContent, limit);
+    const sliced: HydratedMemoryEvidence = {
+      ...baseItem,
+      content: clipped.text,
+      estimated_tokens: estimateTokens(clipped.text)
+    };
+    return {
+      item: sliced,
+      load_view: {
+        partial: true,
+        mode: "fact",
+        ...(clipped.truncated ? { truncated: true } : {}),
+        total_chars: totalChars,
+        returned_chars: clipped.text.length,
+        ...(parentSection ? { matched_sections: [parentSection.heading] } : {}),
+        matched_fact: {
+          fact_id: fact.fact_id,
+          text: fact.text,
+          ...(parentHeading ? { parent_heading: parentHeading } : {}),
+          ...(fact.canonical_time ? { canonical_time: fact.canonical_time } : {}),
+          ...(fact.supersedes ? { supersedes: fact.supersedes } : {}),
+          evidence_refs: fact.evidence_refs.slice()
+        }
+      }
+    };
+  }
+
+  if (options.section) {
+    const needle = options.section.trim().normalize("NFKC").toLocaleLowerCase();
+    const level2Plus = sections.filter((s) => s.level >= 2);
+    const pool = level2Plus.length > 0 ? level2Plus : sections;
+    let matched = pool.filter((s) => s.heading.normalize("NFKC").toLocaleLowerCase().includes(needle));
+    if (matched.length === 0) {
+      const terms = tokenizeRetrievalText(needle);
+      if (terms.length > 0) {
+        matched = pool
+          .map((s) => {
+            const hay = s.heading.normalize("NFKC").toLocaleLowerCase();
+            const hits = terms.filter((term) => hay.includes(term)).length;
+            return { section: s, ratio: hits / terms.length, hits };
+          })
+          .filter((entry) => entry.hits > 0 && entry.ratio >= 0.5)
+          .sort((a, b) => b.ratio - a.ratio || b.hits - a.hits)
+          .slice(0, 5)
+          .map((entry) => entry.section);
+      }
+    }
+    const limit = Math.max(500, options.maxChars ?? 16_000);
+    if (matched.length === 0) {
+      const recentHeadings = (hydrated.layer === "L2" ? sectionHeadings.slice(-25) : sectionHeadings.slice(0, 25));
+      const sliced: HydratedMemoryEvidence = {
+        ...baseItem,
+        content: "",
+        estimated_tokens: 1
+      };
+      return {
+        item: sliced,
+        load_view: {
+          partial: true,
+          mode: "section",
+          total_chars: totalChars,
+          returned_chars: 0,
+          matched_sections: [],
+          available_sections_count: sectionHeadings.length,
+          available_sections: recentHeadings,
+          hint: "No section heading matched. Pick a heading from available_sections or load with fact_id."
+        }
+      };
+    }
+    const joined = matched.map((s) => s.text).join("\n\n");
+    const clipped = clipChars(joined, limit);
+    const sliced: HydratedMemoryEvidence = {
+      ...baseItem,
+      content: clipped.text,
+      estimated_tokens: estimateTokens(clipped.text)
+    };
+    return {
+      item: sliced,
+      load_view: {
+        partial: true,
+        mode: "section",
+        ...(clipped.truncated ? { truncated: true } : {}),
+        total_chars: totalChars,
+        returned_chars: clipped.text.length,
+        matched_sections: matched.map((s) => s.heading)
+      }
+    };
+  }
+
+  const effectiveLimit = options.maxChars !== undefined
+    ? Math.max(500, options.maxChars)
+    : (!options.full && hydrated.layer !== "L1" ? DEFAULT_SAFE_LOAD_MAX_CHARS : undefined);
+
+  if (effectiveLimit !== undefined && totalChars > effectiveLimit) {
+    const window: "latest_tail" | "head" = hydrated.layer === "L2" ? "latest_tail" : "head";
+    let boundedText: string;
+    if (window === "latest_tail") {
+      const rawTail = hydrated.content.slice(Math.max(0, totalChars - effectiveLimit));
+      const headingBreak = rawTail.search(/\n##\s+/);
+      const snapped = headingBreak >= 0 && rawTail.length - headingBreak >= Math.floor(effectiveLimit * 0.4)
+        ? rawTail.slice(headingBreak + 1)
+        : rawTail;
+      boundedText = `…[earlier timeline omitted; total ${totalChars} chars]\n\n${snapped.trimStart()}`;
+    } else {
+      const rawHead = hydrated.content.slice(0, effectiveLimit);
+      const lastHeading = rawHead.lastIndexOf("\n## ");
+      const snapped = lastHeading >= Math.floor(effectiveLimit * 0.5) ? rawHead.slice(0, lastHeading) : rawHead;
+      boundedText = `${snapped.trimEnd()}\n\n…[remaining content omitted; total ${totalChars} chars]`;
+    }
+    const previewHeadings = window === "latest_tail" ? sectionHeadings.slice(-20) : sectionHeadings.slice(0, 20);
+    const sliced: HydratedMemoryEvidence = {
+      ...baseItem,
+      content: boundedText,
+      estimated_tokens: estimateTokens(boundedText)
+    };
+    return {
+      item: sliced,
+      load_view: {
+        partial: true,
+        mode: "bounded",
+        truncated: true,
+        window,
+        total_chars: totalChars,
+        returned_chars: boundedText.length,
+        available_sections_count: sectionHeadings.length,
+        ...(previewHeadings.length ? { available_sections: previewHeadings } : {}),
+        hint: "Document exceeds safe default load limit. Pass section=<heading>, fact_id=<id>, or full=true to load more."
+      }
+    };
+  }
+
+  const fullItem: HydratedMemoryEvidence = {
+    ...baseItem,
+    estimated_tokens: estimateTokens(baseItem.content)
+  };
+  return {
+    item: fullItem,
+    load_view: {
+      partial: false,
+      mode: "full",
+      total_chars: totalChars,
+      returned_chars: fullItem.content.length
+    }
+  };
+}
+
 /**
  * Build a small, read-only evidence pack for causal/WHY review.
  *
@@ -219,7 +471,7 @@ export async function explainMemoryWhy(input: {
     accountId: input.accountId,
     evidenceRef: input.evidenceRef
   });
-  const jobs = await listDistillationJobs(input.stateRoot, input.accountId, true);
+  const jobs = await readDistillationJobsSnapshot(input.stateRoot, input.accountId, true);
   const rootJob = revisionJobFromRef(jobs, root.evidence_ref);
   const direct = rankWhyEvidence(rootJob?.evidence ?? [], queryTerms).slice(0, maxSources);
   const supporting: Array<{ item: DistillationEvidenceItem; matched: string[] }> = [];
@@ -301,7 +553,7 @@ function titleFromContent(content: string, fallback: string): string {
   return heading?.replace(/^#{1,3}\s+/, "").trim() || fallback;
 }
 
-function revisionJobFromRef(jobs: readonly DistillationJob[], ref: string): DistillationJob | undefined {
+function revisionJobFromRef(jobs: readonly JobView[], ref: string): JobView | undefined {
   const match = /^(l2|l3|l4|global_state):([^:]+):([^:]+)$/.exec(ref.trim());
   if (!match) return undefined;
   const target = match[1]!;

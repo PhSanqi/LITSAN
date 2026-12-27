@@ -2,7 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { withFileMutationLock } from "./file-mutation-lock.js";
-import { assertActiveDistillationLease, listDistillationJobs, mutateMaintenanceJob, type DistillationJob } from "./distillation-jobs.js";
+import { assertActiveDistillationLease, findDistillationJob, readDistillationJobsSnapshot, type JobView, mutateMaintenanceJob } from "./distillation-jobs.js";
+import { hasColdField } from "./cold-ledger.js";
 import { distillationRevisionBody, validateDurableMemoryContent } from "./distillation-contract.js";
 import { normalizeL2EventKey, resolveChunkEvents } from "./core/maintenance/merge-l2.js";
 import { validateL2ChunkAnswer } from "./core/maintenance/answers.js";
@@ -59,10 +60,11 @@ export async function mutateBranchDraft<T>(stateRoot: string, account: string, p
 }
 
 /** Same canonical main-head ordering as the maintenance chunk merge. */
-export function mainL2Head(jobs: DistillationJob[], projectIds: string[]): DistillationJob | undefined {
-  return jobs.filter(j => j.status === "completed" && j.target === "l2" && j.result_kind === "l2" &&
-    j.result_id && j.result_content?.trim() && j.project_id && projectIds.includes(j.project_id))
-    .sort((a, b) => (a.result_committed_at ?? a.completed_at ?? a.updated_at).localeCompare(b.result_committed_at ?? b.completed_at ?? b.updated_at) || a.job_id.localeCompare(b.job_id)).at(-1);
+export function mainL2Head<T extends JobView>(jobs: readonly T[], projectIds: string[]): T | undefined {
+  const candidates = jobs.filter(j => j.status === "completed" && j.target === "l2" && j.result_kind === "l2" &&
+    j.result_id && j.project_id && projectIds.includes(j.project_id) && hasColdField(j as never, "result_content"))
+    .sort((a, b) => (b.result_committed_at ?? b.completed_at ?? b.updated_at).localeCompare(a.result_committed_at ?? a.completed_at ?? a.updated_at) || b.job_id.localeCompare(a.job_id));
+  return candidates.find(j => Boolean(j.result_content?.trim()));
 }
 
 /** Reuse the chunk validator, including all bilingual/ref/date/length checks. */
@@ -87,7 +89,7 @@ export async function completeBranchJobWithEvents(input: {
   projects?: Pick<ProjectReader, "storageIds">;
 }): Promise<{ appended: number; dropped_duplicates: number; job_completed: boolean }> {
   const { stateRoot, accountId, jobId, leaseOwner, leaseToken } = input;
-  const job = (await listDistillationJobs(stateRoot, accountId)).find(j => j.job_id === jobId);
+  const job = await findDistillationJob(stateRoot, accountId, jobId);
   if (!job) throw new Error("distillation job not found for account");
   if (job.branch_id && job.l2_restructure) throw new Error("restructure_job_not_branch");
   if (!job.branch_id || job.branch_id === "main" || job.target !== "l2" || !job.project_id) throw new Error("not a branch L2 job");
@@ -102,13 +104,13 @@ export async function completeBranchJobWithEvents(input: {
     const branch = await store.resolve(accountId, job.project_id!, job.branch_id!, { includeClosed: true });
     const storageIds = input.projects ? await input.projects.storageIds(accountId, job.project_id!) : [job.project_id!];
     const result = await mutateBranchDraft(stateRoot, accountId, job.project_id!, job.branch_id!, async draft => {
-      const current = (await listDistillationJobs(stateRoot, accountId)).find(j => j.job_id === jobId)!;
+      const current = (await findDistillationJob(stateRoot, accountId, jobId))!;
       if (current.status === "completed" && current.result_kind === "branch_draft") return { appended: 0, dropped_duplicates: 0 };
       assertActiveDistillationLease(current, leaseOwner, leaseToken);
       if (draft.events.some(e => e.job_id === jobId)) return { appended: 0, dropped_duplicates: 0 };
       if (draft.status === "merged") { draft.merged_event_count = draft.events.length; draft.status = "open"; delete draft.merged_at; delete draft.merge_job_id; }
       if (branch?.status === "expired") { draft.status = "archived"; draft.archived_at ??= now; }
-      const head = mainL2Head(await listDistillationJobs(stateRoot, accountId), storageIds);
+      const head = mainL2Head(await readDistillationJobsSnapshot(stateRoot, accountId), storageIds);
       const seen = new Set(draft.events.map(e => normalizeL2EventKey(e.event.date + " " + e.event.title_en)));
       for (const match of (head ? distillationRevisionBody(head) : "").normalize("NFKC").matchAll(/^##\s+(\d{4}-\d{2}-\d{2})\s*[:：]\s*(.+)$/gm)) {
         seen.add(normalizeL2EventKey(match[1] + " " + match[2]!.split(" / ")[0]));

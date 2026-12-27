@@ -13,7 +13,7 @@ import { discoverySkipReason } from "./core/lifecycle/distillation-eligibility.j
 import { assignEventBranch, effectiveBranches, eventBranchAssignment, listEventsByKey } from "./capture-branch-assignments.js";
 import { captureIngestedAt, captureIsFullyExcludedFromMemory, listCaptureEvents } from "./capture.js";
 import { resolveCaptureProject } from "./capture-project-resolution.js";
-import { getDistillationConfig, listDistillationJobs, type DistillationJob } from "./distillation-jobs.js";
+import { getDistillationConfig, readDistillationJobsSnapshot, type JobView } from "./distillation-jobs.js";
 import { buildProjectModel, type ProjectModelBuilderDeps } from "./shell/archify/project-model.js";
 import { isWorkstreamEnabled } from "./workstream-config.js";
 import type { ProjectReader } from "./core/ports/projects.js";
@@ -30,7 +30,7 @@ export async function readBranchBase(runtime: ProjectModelBuilderDeps, stateRoot
 
 /** Same read-only claimed-evidence lookup as discovery; no distillation policy changes. */
 export async function claimedBranchEvents(stateRoot: string, account: string): Promise<Set<string>> {
-  const jobs = await listDistillationJobs(stateRoot, account);
+  const jobs = await readDistillationJobsSnapshot(stateRoot, account);
   return new Set(jobs.filter(j => j.target === "l2")
     .flatMap(j => j.evidence_refs.filter(ref => ref.startsWith("l1:")).map(ref => ref.slice(3))));
 }
@@ -148,10 +148,10 @@ export async function retagBranchEvents(input: { runtime: WorkstreamDeps; stateR
 
 export type WorkstreamMergeDeps = { stateRoot: string; runtime: WorkstreamDeps & DistillationSubmitDeps };
 
-async function hasUndistilledBranchL1(deps: WorkstreamMergeDeps, projectId: string, branchId: string, jobs?: DistillationJob[]): Promise<boolean> {
+async function hasUndistilledBranchL1(deps: WorkstreamMergeDeps, projectId: string, branchId: string, jobs?: readonly JobView[]): Promise<boolean> {
   const { stateRoot, runtime } = deps;
   const config = await getDistillationConfig(stateRoot);
-  const claimed = new Set((jobs ?? await listDistillationJobs(stateRoot, runtime.accountId)).filter(j => j.target === "l2")
+  const claimed = new Set((jobs ?? await readDistillationJobsSnapshot(stateRoot, runtime.accountId)).filter(j => j.target === "l2")
     .flatMap(j => j.evidence_refs.filter(ref => ref.startsWith("l1:")).map(ref => ref.slice(3))));
   const captures = await listCaptureEvents(stateRoot, runtime.accountId, { completeOnly: true, ingested: true });
   const effective = await effectiveBranches(stateRoot, runtime.accountId, captures.map(e => e.event_id));
@@ -168,7 +168,7 @@ async function hasUndistilledBranchL1(deps: WorkstreamMergeDeps, projectId: stri
   return false;
 }
 
-export async function mergeBranch(deps: WorkstreamMergeDeps, projectId: string, branchId: string, now = new Date(), sweepJobs?: DistillationJob[]) {
+export async function mergeBranch(deps: WorkstreamMergeDeps, projectId: string, branchId: string, now = new Date(), sweepJobs?: readonly JobView[]) {
   const { stateRoot, runtime } = deps, account = runtime.accountId;
   // Store lock first, including cap/close callers; a separate project mutex also
   // fences independent store instances and serializes the external main commit.
@@ -178,7 +178,7 @@ export async function mergeBranch(deps: WorkstreamMergeDeps, projectId: string, 
       if (!branch) throw new Error("unknown branch");
       if (branch.status === "merged") return { status: "merged" as const, appended: 0 };
       if (branch.status !== "closing") return { status: "deferred" as const, reason: "not_closing", deferred: "not_closing" as const };
-      const allJobs = sweepJobs ?? await listDistillationJobs(stateRoot, account);
+      const allJobs = sweepJobs ?? await readDistillationJobsSnapshot(stateRoot, account);
       const jobs = allJobs.filter(j => j.project_id === projectId && j.branch_id === branchId);
       await mutateBranchDraft(stateRoot, account, projectId, branchId, async current => {
         const failed = jobs.filter(j => j.status === "failed").map(j => j.job_id).sort();
@@ -207,7 +207,7 @@ export async function closeWorkstreamBranch(deps: WorkstreamMergeDeps, projectId
   const branch = await runtime.branches.resolve(runtime.accountId, projectId, reference, { includeClosed: true });
   if (!branch) throw new Error("unknown branch");
   const draft = await readBranchDraft(stateRoot, runtime.accountId, projectId, branch.branchId);
-  const hasBranchJobs = (await listDistillationJobs(stateRoot, runtime.accountId)).some(j => j.project_id === projectId && j.branch_id === branch.branchId);
+  const hasBranchJobs = (await readDistillationJobsSnapshot(stateRoot, runtime.accountId)).some(j => j.project_id === projectId && j.branch_id === branch.branchId);
   if (!await isWorkstreamEnabled(stateRoot, runtime.accountId, projectId) && !draft && !hasBranchJobs) {
     return { branch: await runtime.branches.close(runtime.accountId, projectId, reference) };
   }
@@ -220,7 +220,7 @@ export async function closeWorkstreamBranch(deps: WorkstreamMergeDeps, projectId
 export async function sweepWorkstreamBranches(deps: WorkstreamMergeDeps, now = new Date()): Promise<void> {
   const { runtime, stateRoot } = deps, account = runtime.accountId;
   // Read the account ledger once; reuse its claimed/pending snapshot per branch.
-  const allJobs = await listDistillationJobs(stateRoot, account);
+  const allJobs = await readDistillationJobsSnapshot(stateRoot, account);
   for (const project of await runtime.projects.list(account)) {
     const projectId = project.projectId, enabled = await isWorkstreamEnabled(stateRoot, account, projectId);
     for (const branch of await runtime.branches.list(account, projectId, { includeClosed: true })) {

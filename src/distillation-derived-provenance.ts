@@ -1,7 +1,6 @@
 import {
   distillationResultTimestamp,
-  type DistillationEvidenceItem,
-  type DistillationJob
+  type JobView
 } from "./distillation-jobs.js";
 import { canonicalDistillationBody, distillationRevisionBody } from "./distillation-contract.js";
 
@@ -12,17 +11,24 @@ export type DerivedL3ConflictReason =
 
 export type DerivedL3ClaimInspection =
   | { state: "missing" }
-  | { state: "valid"; claims: DistillationJob[]; representative: DistillationJob }
-  | { state: "conflict"; claims: DistillationJob[]; reason: DerivedL3ConflictReason };
+  | { state: "valid"; claims: JobView[]; representative: JobView }
+  | { state: "conflict"; claims: JobView[]; reason: DerivedL3ConflictReason };
 
-export function completedL2EvidenceRef(source: DistillationJob): string {
+export function completedL2EvidenceRef(source: JobView): string {
   if (!source.result_id?.trim()) throw new Error("completed L2 source is missing result id");
   return `l2:${source.result_id}:${source.job_id}`;
 }
 
 export function exactCompletedL2Evidence(
-  item: DistillationEvidenceItem,
-  source: DistillationJob
+  item: {
+    readonly ref: string;
+    readonly kind: string;
+    readonly layer?: string;
+    readonly project_id?: string | null;
+    readonly content?: string;
+    readonly timestamp: string;
+  },
+  source: JobView
 ): boolean {
   return item.ref === completedL2EvidenceRef(source) &&
     item.kind === "artifact" &&
@@ -41,20 +47,23 @@ export function exactCompletedL2Evidence(
  * many-L2 -> one-L3 consolidation.
  */
 export function validL3EvidenceBatch(
-  child: DistillationJob,
-  jobs: readonly DistillationJob[]
+  child: JobView,
+  jobs: readonly JobView[]
 ): boolean {
   if (child.target !== "l3" || child.scope !== "project" || !child.project_id) return false;
   if (child.evidence_refs.length === 0 || child.evidence_refs.length !== child.evidence.length) return false;
-  if (new Set(child.evidence_refs).size !== child.evidence_refs.length) return false;
+  const wantedRefs = new Set(child.evidence_refs);
+  if (wantedRefs.size !== child.evidence_refs.length) return false;
   if (new Set(child.evidence.map((item) => item.ref)).size !== child.evidence.length) return false;
 
-  const completedL2ByRef = new Map<string, DistillationJob>();
+  const completedL2ByRef = new Map<string, JobView>();
   for (const source of jobs) {
     if (source.target !== "l2" || source.result_kind !== "l2" || source.status !== "completed" ||
-        source.project_id !== child.project_id || !source.result_id?.trim() ||
-        !source.result_content?.trim() || !distillationResultTimestamp(source)) continue;
-    completedL2ByRef.set(completedL2EvidenceRef(source), source);
+        source.project_id !== child.project_id || !source.result_id?.trim()) continue;
+    const ref = completedL2EvidenceRef(source);
+    if (!wantedRefs.has(ref)) continue;
+    if (!distillationResultTimestamp(source) || !source.result_content?.trim()) continue;
+    completedL2ByRef.set(ref, source);
   }
 
   return child.evidence_refs.every((ref) => {
@@ -71,8 +80,8 @@ export function validL3EvidenceBatch(
  * conflict. A single L3 claim may legitimately contain other exact L2 refs.
  */
 export function inspectDerivedL3Claims(
-  jobs: readonly DistillationJob[],
-  source: DistillationJob
+  jobs: readonly JobView[],
+  source: JobView
 ): DerivedL3ClaimInspection {
   const evidenceRef = completedL2EvidenceRef(source);
   const matches = jobs.filter((job) =>

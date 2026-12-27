@@ -1,3 +1,4 @@
+import { recordStage } from "./card-timing.js";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, stat, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
@@ -20,9 +21,10 @@ export async function withFileMutationLock<T>(targetPath: string, run: () => Pro
   let release!: () => void;
   const current = new Promise<void>((resolveLock) => { release = resolveLock; });
   processMutationTails.set(key, current);
+  const queued = performance.now();
   await previous;
   try {
-    return await withCrossProcessLock(key, run);
+    return await withCrossProcessLock(key, () => { recordStage("lock_wait", queued); return run(); });
   } finally {
     release();
     if (processMutationTails.get(key) === current) processMutationTails.delete(key);

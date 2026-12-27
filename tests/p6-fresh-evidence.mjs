@@ -205,7 +205,7 @@ test('litsan_context returns populated fresh evidence through runtime, router an
     return { data: JSON.parse(response.content[0].text), bytes: Buffer.byteLength(response.content[0].text, 'utf8') };
   };
   try {
-    const { data, bytes } = await call('litsan_context', { query: 'retrieval repair', project: 'demo', cross_project_skills: false });
+    const { data, bytes } = await call('litsan_context', { query: 'retrieval repair', project: 'demo', cross_project_skills: false, detail: 'brief' });
     assert.equal(data.resolvedProjectId, 'demo');
     assert.deepEqual(fresh(data).map(item => item.id), ['mcp-4', 'mcp-3', 'mcp-2', 'mcp-1']);
     assert.equal(data.projectMemory[0].provenance.memoryLayer, 'L3');
@@ -225,10 +225,10 @@ test('litsan_context returns populated fresh evidence through runtime, router an
     const { data: why } = await call('litsan_memory', { action: 'why', evidence_ref: item.evidenceRef, query: 'retrieval repair' });
     assert.equal(why.evidence_ref, item.evidenceRef);
     assert.equal(why.root.layer, 'L1');
-    const { data: noContinuity } = await call('litsan_context', { query: 'continue the repair', conversation_id: 'continuity', cross_project_skills: false });
+    const { data: noContinuity } = await call('litsan_context', { query: 'continue the repair', conversation_id: 'continuity', cross_project_skills: false, detail: 'brief' });
     assert.equal(noContinuity.resolvedProjectId, null);
     assert.equal(noContinuity.projectMemory.length, 0);
-    const { data: continued } = await call('litsan_context', { query: 'continue the repair', continuity_id: 'continuity', cross_project_skills: false });
+    const { data: continued } = await call('litsan_context', { query: 'continue the repair', continuity_id: 'continuity', cross_project_skills: false, detail: 'brief' });
     assert.equal(continued.resolvedProjectId, null);
     assert.equal(continued.recallScope, 'global_only');
     assert.deepEqual(fresh(continued).map(item => item.id), ['mcp-4', 'mcp-3']);

@@ -483,8 +483,11 @@ for (const action of ["inline_claim", "next"]) test(`lazy inline claims are scop
   assert.equal((await call({ action, inline_turn_event: "" })).code, "turn_unavailable");
   assert.equal((await call({ action, inline_turn_event: "l1_missing" })).code, "turn_unavailable");
   assert.equal((await call({ ...args, project: "beta" })).code, "wrong_project");
-  const [first, retry] = await Promise.all([call(args), call(args)]); assert.equal(first.ok, true); assert.ok(first.card); assert.ok(first.card.input.items.length);
+  const [first, retry] = await Promise.all([call(args), call(args)]); assert.equal(first.ok, true); assert.ok(first.card);
   assert.equal(retry.card.card_id, first.card.card_id); assert.equal(retry.card.lease_token, first.card.lease_token);
+  // r3: the input ships once per lease; the other concurrent answer is a compact pointer (inline_load reloads).
+  assert.equal([first, retry].filter(r => r.card.input?.items?.length).length, 1);
+  assert.equal([first, retry].filter(r => r.card.input_omitted === true).length, 1);
   assert.equal((await readMaintenanceOfferState(f.stateRoot, "acct", Date.now())).cards_offered, 1);
   await turnCall(f, "commit", { event_id: opened.event_id, project: "alpha", assistant_text: "Normal response.", inline_maintenance: false });
   assert.equal((await call(args)).code, "turn_unavailable");
@@ -591,7 +594,7 @@ test("in-turn cards respect explicit token budgets, including replay and release
   await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet" });
   await ensureCards(f.deps);
   const small = await turnCall(f, "open", { project: "alpha", conversation_id: "small-budget", turn_id: "small",
-    user_text: "A normal question", inline_maintenance: true });
+    user_text: "A normal question", inline_maintenance: true, client_profile: { max_card_tokens: 3000 } });
   assert.equal(small.inline_maintenance, undefined);
   assert.equal((await readMaintenanceStore(f.stateRoot, "acct")).cards.find(c => c.kind === "l2_chunk").status, "pending");
   const args = { project: "alpha", conversation_id: "large-budget", turn_id: "large", user_text: "A normal question",
@@ -604,7 +607,7 @@ test("in-turn cards respect explicit token budgets, including replay and release
   const loaded = JSON.parse((await f.client.callTool({ name: "litsan_card", arguments: { action: "inline_load", project: "alpha",
     card_id: card.card_id, lease_token: card.lease_token, inline_turn_event: opened.event_id } })).content[0].text);
   assert.deepEqual(loaded, { ok: false, code: "card_too_large" });
-  await turnCall(f, "commit", { event_id: opened.event_id, conversation_id: "large-budget", project: "alpha", assistant_text: "Normal answer." });
+  await turnCall(f, "commit", { inline_maintenance: false, event_id: opened.event_id, conversation_id: "large-budget", project: "alpha", assistant_text: "Normal answer." });
   assert.equal((await readMaintenanceStore(f.stateRoot, "acct")).cards.find(c => c.card_id === card.card_id).status, "pending");
   const delegated = (await f.call("next", { project: "alpha", kinds: ["l2_chunk"] })).card;
   assert.equal(delegated.card_id, card.card_id, "a capable delegate can still claim the preserved card");
@@ -625,7 +628,7 @@ test("in-turn load checks the budget after adding recent timeline context", asyn
     assert.equal(loaded.ok, true); assert.ok(loaded.card.est_tokens <= 2000);
     assert.deepEqual(loaded.card.input.items, job(`in-turn-context-${oversized}`, 200, 1).evidence);
     if (oversized) assert.deepEqual(loaded.card.input.base_recent, []);
-    await turnCall(f, "commit", { event_id: opened.event_id, project: "alpha", assistant_text: "Normal answer." });
+    await turnCall(f, "commit", { inline_maintenance: false, event_id: opened.event_id, project: "alpha", assistant_text: "Normal answer." });
     assert.equal((await readMaintenanceStore(f.stateRoot, "acct")).cards.find(c => c.card_id === card.card_id).status, "pending");
     assert.equal(f.writes.length, 0);
   }
@@ -654,7 +657,7 @@ test("new in-turn L2 jobs split to the client budget and merge every source in o
     const output = answer(loaded.card, index);
     output.events[0].evidence_refs = loaded.card.allowed_refs;
     output.events[0].body_en = "Atomic fact: " + output.events[0].body_en + " | Evidence: " + loaded.card.allowed_refs.join(", ");
-    const committed = await turnCall(f, "commit", { event_id: opened.event_id, conversation_id: "adaptive", project: "alpha",
+    const committed = await turnCall(f, "commit", { inline_maintenance: false, event_id: opened.event_id, conversation_id: "adaptive", project: "alpha",
       assistant_text: "Normal answer.", maintenance_answer: { card_id: offered.card_id, lease_token: offered.lease_token, answer: output } });
     assert.equal(committed.maintenance_result.ok, true);
   }
@@ -679,7 +682,7 @@ test("budget-aware generation preserves requested sets and leaves indivisible la
 
   const large = await fixture(t, [job("indivisible-large", 8000, 1)]);
   await setMaintenanceConfig(large.stateRoot, { conversation_maintenance: "quiet" });
-  const skipped = await turnCall(large, "open", { project: "alpha", user_text: "Continue", inline_maintenance: true });
+  const skipped = await turnCall(large, "open", { project: "alpha", user_text: "Continue", inline_maintenance: true, client_profile: { max_card_tokens: 3000 } });
   assert.equal(skipped.inline_maintenance, undefined);
   const card = (await large.call("next", { project: "alpha", kinds: ["l2_chunk"] })).card;
   assert.ok(card.est_tokens > 3000);
@@ -699,12 +702,12 @@ test("in-turn replan preserves coalesced parents and merges all evidence once", 
   assert.ok(oldCard.est_tokens > 3000);
   const parentBefore = (await listDistillationJobs(f.stateRoot, "acct")).filter(j => sources.some(s => s.job_id === j.job_id));
   const open = index => turnCall(f, "open", { project: "alpha", conversation_id: "replan", turn_id: `replan-${index}`,
-    user_text: "Continue the project", inline_maintenance: true });
+    user_text: "Continue the project", inline_maintenance: true, client_profile: { max_card_tokens: 3000 } });
   const starts = await Promise.all([open(0), open(1)]);
   const offered = starts.filter(x => x.inline_maintenance?.kind === "l2_chunk");
   assert.equal(offered.length, 1, "concurrent turns cannot lease the same first chunk");
   for (const start of starts.filter(x => x !== offered[0]))
-    await turnCall(f, "commit", { event_id: start.event_id, project: "alpha", assistant_text: "Normal answer." });
+    await turnCall(f, "commit", { inline_maintenance: false, event_id: start.event_id, project: "alpha", assistant_text: "Normal answer." });
   const after = await readMaintenanceStore(f.stateRoot, "acct");
   const newSet = after.sets.find(s => s.set_id === oldSet.set_id);
   const cards = newSet.card_ids.map(id => after.cards.find(c => c.card_id === id));
@@ -723,7 +726,7 @@ test("in-turn replan preserves coalesced parents and merges all evidence once", 
     assert.equal(loaded.ok, true); assert.ok(loaded.card.est_tokens <= 3000);
     const output = answer(loaded.card, index); output.events[0].evidence_refs = loaded.card.allowed_refs;
     output.events[0].body_en = "Atomic fact: " + output.events[0].body_en + " | Evidence: " + loaded.card.allowed_refs.join(", ");
-    const result = await turnCall(f, "commit", { event_id: turn.event_id, project: "alpha", assistant_text: "Normal answer.",
+    const result = await turnCall(f, "commit", { inline_maintenance: false, event_id: turn.event_id, project: "alpha", assistant_text: "Normal answer.",
       maintenance_answer: { card_id: card.card_id, lease_token: card.lease_token, answer: output } });
     assert.equal(result.maintenance_result.ok, true);
   }
@@ -771,9 +774,9 @@ test("in-turn replan only changes untouched sets in the active branch", async t 
   await mutateMaintenanceJob(f.stateRoot, "acct", "branch-old", item => { item.branch_id = branch.branchId; });
   await ensureCards(f.deps);
   const before = await readMaintenanceStore(f.stateRoot, "acct");
-  const main = await turnCall(f, "open", { project: "alpha", user_text: "Main work", inline_maintenance: true });
+  const main = await turnCall(f, "open", { project: "alpha", user_text: "Main work", inline_maintenance: true, client_profile: { max_card_tokens: 3000 } });
   assert.deepEqual((await readMaintenanceStore(f.stateRoot, "acct")).sets[0].card_ids, before.sets[0].card_ids);
-  const turn = await turnCall(f, "open", { project: "alpha", branch: branch.branchId, user_text: "Branch work", inline_maintenance: true });
+  const turn = await turnCall(f, "open", { project: "alpha", branch: branch.branchId, user_text: "Branch work", inline_maintenance: true, client_profile: { max_card_tokens: 3000 } });
   assert.ok(turn.inline_maintenance?.est_tokens <= 3000);
   const after = await readMaintenanceStore(f.stateRoot, "acct");
   assert.notDeepEqual(after.sets[0].card_ids, before.sets[0].card_ids);
@@ -802,8 +805,8 @@ test("budget-aware in-turn chunks stay within their workstream branch", async t 
   assert.equal(wrongBranch.code, "card_unavailable");
   const sameBranch = JSON.parse((await f.client.callTool({ name: "litsan_card", arguments: { ...args, inline_turn_event: opened.event_id } })).content[0].text);
   assert.equal(sameBranch.ok, true);
-  await turnCall(f, "commit", { event_id: opened.event_id, project: "alpha", assistant_text: "Branch answer." });
-  await turnCall(f, "commit", { event_id: main.event_id, project: "alpha", assistant_text: "Main answer." });
+  await turnCall(f, "commit", { inline_maintenance: false, event_id: opened.event_id, project: "alpha", assistant_text: "Branch answer." });
+  await turnCall(f, "commit", { inline_maintenance: false, event_id: main.event_id, project: "alpha", assistant_text: "Main answer." });
   assert.equal((await readMaintenanceStore(f.stateRoot, "acct")).cards.find(c => c.card_id === card.card_id).status, "pending");
   assert.equal(f.writes.length, 0);
 });
@@ -895,7 +898,7 @@ test("record-only hosts still capture the turn without issuing an invisible card
   assert.equal(recorded.ingested, true); assert.equal(recorded.maintenance, undefined); assert.equal(recorded.inline_maintenance, undefined);
   assert.equal((await readMaintenanceLog(f.stateRoot, "acct")).some(e => e.outcome === "offered" || e.outcome === "leased"), false);
 });
-test("quiet MCP turns release a skipped card even when the client omits inline flags", async t => {
+test("quiet MCP commit resumes its card with full input and counts one opportunity", async t => {
   const f = await fixture(t, [job("universal-skip", 200, 1)]);
   await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet", inline_every_n_turns: 1 }); await ensureCards(f.deps);
   const agent = await turnCall(f, "open", { project: "alpha", origin: "agent", user_text: "Agent task" });
@@ -908,7 +911,16 @@ test("quiet MCP turns release a skipped card even when the client omits inline f
   assert.equal(committed.ingested, true);
   assert.equal(committed.maintenance, undefined);
   const card = (await readMaintenanceStore(f.stateRoot, "acct")).cards.find(c => c.card_id === opened.inline_maintenance.card_id);
-  assert.equal(card.status, "pending"); assert.equal(card.lease, undefined);
+  assert.equal(card.status, "leased");
+  assert.equal(committed.inline_maintenance.card_id, card.card_id);
+  assert.ok(committed.inline_maintenance.input);
+  const replay = await turnCall(f, "commit", { event_id: opened.event_id, project: "alpha", assistant_text: "Normal answer" });
+  assert.equal(replay.inline_maintenance.lease_token, committed.inline_maintenance.lease_token);
+  const stats = await f.call("queue_status", { project: "alpha", detailed: true, dry: true });
+  assert.equal(stats.conversation_cadence.opportunities_24h, 1);
+  assert.equal(stats.conversation_cadence.issued_cards, 1);
+  const state = await readMaintenanceOfferState(f.stateRoot, "acct", Date.now() + 86400000);
+  assert.equal(state.opportunities.length, 1, "midnight must not reset observation history");
 });
 test("in-turn card cannot be submitted by another conversation", async t => {
   const f = await fixture(t, [job("in-turn-owner", 200, 1)]);
@@ -960,6 +972,8 @@ test("in-turn card can be submitted through the existing card tool before the fi
   assert.equal(f.writes.length, 1);
 });
 test("in-turn Codex hook carries one model result through the real card and turn tools", async t => {
+  // The in-turn card route is opt-in since pull-on-demand memory; these tests cover that route.
+  process.env.LITSAN_INLINE_CARDS = "1"; t.after(() => { delete process.env.LITSAN_INLINE_CARDS; });
   const f = await fixture(t, [job("in-turn-hook", 200, 1)]); await seedTimeline(f);
   await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet" }); await ensureCards(f.deps);
   let state = { sequence: 0, skipped: {} }, stdout = "", generations = 0;
@@ -988,6 +1002,8 @@ test("in-turn Codex hook carries one model result through the real card and turn
   assert.equal(f.writes.length, 1);
 });
 test("an open response lost in transit leaves no lease and the preallocated event can claim", async t => {
+  // The in-turn card route is opt-in since pull-on-demand memory; these tests cover that route.
+  process.env.LITSAN_INLINE_CARDS = "1"; t.after(() => { delete process.env.LITSAN_INLINE_CARDS; });
   const f = await fixture(t, [job("lazy-timeout", 200, 1)]); await seedTimeline(f);
   await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet" });
   let state = { sequence: 0, skipped: {} }, stdout = "";
@@ -1006,6 +1022,8 @@ test("an open response lost in transit leaves no lease and the preallocated even
   assert.equal(claimed.ok, true); assert.ok(claimed.card);
 });
 test("Claude hook exposes its leased card for immediate submit before the user task ends", async t => {
+  // The in-turn card route is opt-in since pull-on-demand memory; these tests cover that route.
+  process.env.LITSAN_INLINE_CARDS = "1"; t.after(() => { delete process.env.LITSAN_INLINE_CARDS; });
   const f = await fixture(t, [job("claude-early", 200, 1)]); await seedTimeline(f);
   await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet" }); await ensureCards(f.deps);
   const transcript = join(f.stateRoot, "claude-transcript.jsonl");
@@ -1056,11 +1074,11 @@ test("maintenance off commit is byte-identical, accepts profiles on every action
   assert.equal(Object.hasOwn(assigned, "maintenance"), false);
   assert.equal((await readMaintenanceLog(f.stateRoot, "acct")).some(e => e.outcome === "offered"), false);
 });
-test("maintenance quiet inline offers only every fifth light MCP commit without leasing", async t => {
+test("legacy optional offers retain fifth-turn throttling without leasing", async t => {
   const f = await fixture(t, [], true); await seedTimeline(f);
   await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet" });
   for (let i = 1; i <= 10; i++) {
-    const result = await commit(f, `inline-${i}`);
+    const result = { maintenance: await offerForCommit({ ...f.deps, profile: undefined, turn: offerTurn }) };
     assert.equal(Boolean(result.maintenance), i % 5 === 0, `turn ${i}`);
     if (result.maintenance) {
       const offer = result.maintenance;
@@ -1136,25 +1154,23 @@ test("maintenance offer generation reads current visualization at most once, cro
   assert.equal((await readMaintenanceStore(f.stateRoot, "acct")).cards.length, store.cards.length + 1);
   const peek = await peekCard({ ...f.deps, projectId: "alpha", crossProject: true, maxCardTokens: 8000 }); assert.equal(peek.project_id, "beta");
 });
-test("maintenance heavy MCP commit, opt-out, daily cap and offer errors preserve commit results", async t => {
+test("completion delivery respects opt-out and preserves records when allocation fails", async t => {
   const f = await fixture(t, [job("tiny", 100, 1)]);
-  await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet", inline_every_n_turns: 1, daily_card_cap: 1 });
-  assert.equal((await commit(f, "heavy", { assistant_text: "x".repeat(12001) })).maintenance, undefined);
-  await setMaintenanceConfig(f.stateRoot, { opted_out_projects: ["alpha"] }); assert.equal((await commit(f, "optout")).maintenance, undefined);
+  await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet", daily_card_cap: 1, opted_out_projects: ["alpha"] });
+  const opted = await commit(f, "optout"); assert.equal(opted.inline_maintenance, undefined); assert.equal(opted.maintenance_dispatch.reason, "opted_out");
   await setMaintenanceConfig(f.stateRoot, { opted_out_projects: [] });
-  const first = await commit(f, "first", { client_profile: delegate }); assert.ok(first.maintenance);
-  assert.equal((await commit(f, "capped", { client_profile: delegate })).maintenance, undefined);
-  await setMaintenanceConfig(f.stateRoot, { daily_card_cap: 20, delegate_min_interval_s: 0 });
+  const heavy = await commit(f, "heavy", { assistant_text: "x".repeat(12001) }); assert.ok(heavy.inline_maintenance);
   const original = f.runtime.architecture.inspectProjectCognitiveMap, logs = [], error = console.error;
-  f.runtime.architecture.inspectProjectCognitiveMap = async () => { throw Error("offer test failure"); };
+  f.runtime.architecture.inspectProjectCognitiveMap = async () => { throw Error("allocation test failure"); };
   console.error = (...args) => logs.push(args.join(" "));
   try {
-    const result = await commit(f, "error", { client_profile: delegate }); assert.equal(result.ok, true); assert.equal(result.ingested, true); assert.equal(result.maintenance, undefined);
-    assert.ok(logs.some(line => line.includes("offer test failure")));
+    const result = await commit(f, "error"); assert.equal(result.ok, true); assert.equal(result.ingested, true);
+    assert.equal(result.inline_maintenance, undefined); assert.ok(logs.some(line => line.includes("allocation test failure")));
     await writeFile(join(f.stateRoot, "maintenance", "config.json"), "invalid JSON");
     assert.equal((await commit(f, "config-error")).ok, true);
   } finally { console.error = error; f.runtime.architecture.inspectProjectCognitiveMap = original; }
 });
+
 test("maintenance admin config action authorizes, persists patches, and processing payload is dry/account scoped", async t => {
   const f = await fixture(t, [job("tiny", 100, 1)]);
   const action = async (adminView, body) => {
@@ -1520,18 +1536,18 @@ test("waiting metadata in commit and context is scoped, setting gated, bounded a
   const client = new Client({ name: "context", version: "1" }); await client.connect(ct);
   t.after(async () => { await client.close(); await server.close(); });
   const context = async () => {
-    const r = await client.callTool({ name: "litsan_context", arguments: { query: "project context", project: "alpha" } });
+    const r = await client.callTool({ name: "litsan_context", arguments: { detail: "brief", query: "project context", project: "alpha" } });
     assert.equal(r.isError, undefined, JSON.stringify(r)); return JSON.parse(r.content.map(c => c.text ?? "").join(""));
   };
   for (const mode of ["off", "quiet", "visible"]) {
     await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: mode, daily_card_cap: 0 });
-    assert.equal((await commit(f, "empty-" + mode)).maintenance_waiting, undefined);
+    assert.equal((await commit(f, "empty-" + mode, { inline_maintenance: false })).maintenance_waiting, undefined);
     assert.equal((await context()).maintenance_waiting, undefined);
   }
   await markRequested({ ...f.deps, projectId: "alpha", kinds: ["l2_chunk"] });
   for (const mode of ["off", "quiet", "visible"]) {
     await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: mode });
-    const result = await commit(f, "requested-" + mode, { assistant_text: "x".repeat(12001) });
+    const result = await commit(f, "requested-" + mode, { assistant_text: "x".repeat(12001), inline_maintenance: false });
     const ctx = await context();
     if (mode === "off") {
       assert.equal(result.maintenance_waiting, undefined); assert.equal(ctx.maintenance_waiting, undefined);
@@ -1911,19 +1927,19 @@ test('queue-driven first card ignores AI busy, zero capacity and zero cards repo
     assert.ok(result.card); assert.equal(result.dispatch.issued, 1); assert.equal(result.dispatch.availability, undefined);
   }
 });
-test('queue-driven submissions auto-continue up to three without availability, retries do not allocate twice', async t => {
+test('queue-driven submissions auto-continue up to six without availability, retries do not allocate twice', async t => {
   const { f, args } = await queueTurn(t);
   let result = await f.call('next', args), card = result.card, used = 0;
   const seen = new Set();
-  for (let i = 0; i < 3 && card; i++) {
+  for (let i = 0; i < 6 && card; i++) {
     assert.ok(card, JSON.stringify(result)); assert.ok(card.input); assert.ok(!seen.has(card.card_id)); seen.add(card.card_id); used += card.est_tokens;
     const request = { ...args, client_profile: { ...queueProfile, availability: 'busy', available_tokens: 0, cards_per_turn: 0 }, card_id: card.card_id, lease_token: card.lease_token, answer: answer(card) };
     result = await f.call('submit', request); assert.equal(result.ok, true, JSON.stringify(result));
     const retry = await f.call('submit', request); assert.equal(retry.already_accepted, true); assert.equal(retry.inline_maintenance, undefined);
     card = result.inline_maintenance;
   }
-  assert.equal(card, undefined); assert.ok(['turn_cap','token_budget'].includes(result.dispatch.reason)); assert.equal(result.dispatch.issued, seen.size); assert.ok(seen.size >= 2 && seen.size <= 3);
-  assert.ok(used <= 6000); assert.equal(result.dispatch.used_tokens, used);
+  assert.equal(card, undefined); assert.ok(['turn_cap','token_budget'].includes(result.dispatch.reason)); assert.equal(result.dispatch.issued, seen.size); assert.ok(seen.size >= 2 && seen.size <= 6);
+  assert.ok(used <= result.dispatch.total_token_budget); assert.equal(result.dispatch.used_tokens, used);
   assert.equal((await f.call('next', args)).card, null);
   assert.equal((await readMaintenanceOfferState(f.stateRoot, 'acct', Date.now())).cards_offered, seen.size);
 });
@@ -1975,4 +1991,432 @@ test('review continuation keeps admitted evidence available when unrelated map l
   const store = await readMaintenanceStore(f.stateRoot, 'acct');
   assert.equal(store.cards.find(c => c.card_id === first.card.card_id).status, 'accepted');
   assert.equal(f.writes.length, 0);
+});
+// 2026-11-21 card stall: first in-turn card must not keep re-issuing a card that expires unsubmitted,
+// and clients that never submit stop receiving cards except for a periodic probe.
+const { claimInlineMaintenance, maintenanceClientKey } = await import("../dist/maintenance-control.js");
+const { appendMaintenanceLog } = await import("../dist/maintenance-store.js");
+async function stallFixture(t, jobs) {
+  const f = await fixture(t, jobs);
+  await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet", daily_card_cap: 50, daily_est_token_cap: 200000 });
+  await ensureCards(f.deps);
+  const claim = (eventId, now, client) => claimInlineMaintenance({ stateRoot: f.stateRoot, runtime: f.runtime, projectId: "alpha", eventId, branchId: "main", now, client });
+  return { f, claim };
+}
+const byAge = cards => cards.filter(c => c.kind === "l2_chunk" && c.status === "pending").sort((a, b) => a.created_at.localeCompare(b.created_at) || a.card_id.localeCompare(b.card_id));
+test("first in-turn card falls back to a backed-off card only while it has few unsubmitted expiries", async t => {
+  const { f, claim } = await stallFixture(t, [job("stall-a", 200, 1)]);
+  const now = Date.now();
+  const [card] = byAge((await readMaintenanceStore(f.stateRoot, "acct")).cards);
+  const { markMaintenanceDirty } = await import("../dist/maintenance-store.js");
+  const setSkips = (time, skips, until) => withMaintenanceStore(f.stateRoot, "acct", time, async store => {
+    const stored = store.cards.find(c => c.card_id === card.card_id);
+    stored.status = "pending"; delete stored.lease; stored.inline_skips = skips; stored.inline_retry_after = new Date(until).toISOString();
+    markMaintenanceDirty(store);
+  });
+  await setSkips(now, 1, now + 3600000);
+  const fallback = await claim("l1_stall_1", now);
+  assert.equal(fallback.card?.card_id, card.card_id, "first card still guaranteed while the card has few skips");
+  // That lease runs out unsubmitted: the next turn's sweep counts it.
+  await claim("l1_stall_2", now + 901000);
+  assert.equal((await readMaintenanceStore(f.stateRoot, "acct")).cards.find(c => c.card_id === card.card_id).inline_skips, 2);
+  // A card that expired unsubmitted >= inline_fallback_max_skips times is never the fallback inside its retry window.
+  await setSkips(now + 1802000, 3, now + 7200000);
+  const blocked = await claim("l1_stall_3", now + 1803000);
+  assert.equal(blocked.card, null);
+  assert.equal(blocked.dispatch.reason, "no_eligible_card");
+  assert.equal((await readMaintenanceLog(f.stateRoot, "acct")).filter(e => e.harness === "memhub-in-turn:l1_stall_3" && e.outcome === "leased").length, 0);
+  // After the window the card is offered again.
+  assert.equal((await claim("l1_stall_4", now + 7201000)).card?.card_id, card.card_id);
+});
+test("expired in-turn leases back off whatever the owner and are logged under the original owner", async t => {
+  const { f } = await stallFixture(t, [job("stall-owner", 200, 1)]);
+  const now = Date.now();
+  const pull = (time, owner, extra = {}) => nextCard({ ...f.deps, projectId: "alpha", kinds: ["l2_chunk"], now: time, harness: owner,
+    profile: { execution: "inline" }, inlineBranchId: "main", inlineL2MaxTokens: 3000, leaseSeconds: 30, ...extra });
+  const first = (await pull(now, "remote-cli-turn", { inlineIgnoreBackoff: true })).card;
+  assert.ok(first);
+  const again = (await pull(now + 31000, "memhub-in-turn:next", { inlineIgnoreBackoff: true })).card;
+  assert.equal(again.card_id, first.card_id);
+  const stored = (await readMaintenanceStore(f.stateRoot, "acct")).cards.find(c => c.card_id === first.card_id);
+  assert.equal(stored.inline_skips, 1);
+  const expired = (await readMaintenanceLog(f.stateRoot, "acct")).filter(e => e.outcome === "expired");
+  assert.deepEqual(expired.map(e => e.harness), ["remote-cli-turn"]);
+});
+test("a client that never submits gets client_no_submit, then one probe per interval; normal clients are unaffected", async t => {
+  const { f, claim } = await stallFixture(t, [job("stall-client", 200, 1)]);
+  const now = Date.now(), card = byAge((await readMaintenanceStore(f.stateRoot, "acct")).cards)[0];
+  const silent = maintenanceClientKey({ platform: "remote-mcp", clientAgent: "probe-ua" });
+  assert.equal(silent, "remote-mcp:probe-ua");
+  const seed = (client, outcome, i, ts) => ({ ts: new Date(ts).toISOString(), account: "acct", card_id: card.card_id, kind: "l2_chunk", project: "alpha",
+    harness: `memhub-in-turn:seed-${client}-${i}`, profile: "inline", via: "direct", outcome, est_tokens: 100, answer_chars: 0, ...(outcome === "leased" ? { client } : {}) });
+  const entries = [];
+  for (let i = 0; i < 3; i++) entries.push(seed(silent, "leased", i, now - 86400000 + i), seed(silent, "expired", i, now - 86400000 + 1000 + i));
+  // A client that submits keeps working even with expiries; another remote client sharing the platform is separate.
+  for (let i = 0; i < 3; i++) entries.push(seed("local-cli", "leased", i, now - 3600000 + i), seed("local-cli", "expired", i, now - 3500000 + i));
+  entries.push(seed("local-cli", "leased", 9, now - 3000000), seed("local-cli", "accepted", 9, now - 2900000));
+  await appendMaintenanceLog(f.stateRoot, "acct", entries, now);
+  const probe = await claim("l1_client_1", now, silent);
+  assert.ok(probe.card, "a blocked client still gets one probe card");
+  const probeLease = (await readMaintenanceLog(f.stateRoot, "acct")).find(e => e.harness === "memhub-in-turn:l1_client_1" && e.outcome === "leased");
+  assert.equal(probeLease.client, silent);
+  await releaseCard({ ...f.deps, harness: "memhub-in-turn:l1_client_1", cardId: probe.card.card_id, leaseToken: probe.card.lease_token, now: now + 1000 });
+  const blocked = await claim("l1_client_2", now + 2000, silent);
+  assert.equal(blocked.card, null); assert.equal(blocked.dispatch.reason, "client_no_submit");
+  assert.equal((await readMaintenanceStore(f.stateRoot, "acct")).cards.filter(c => c.status === "leased").length, 0, "a blocked claim must not burn a lease");
+  assert.equal((await claim("l1_client_3", now + 23 * 3600000, silent)).dispatch.reason, "client_no_submit");
+  // The probe timestamp survives the daily offer-state reset.
+  assert.equal(Boolean((await readMaintenanceOfferState(f.stateRoot, "acct", now + 25 * 3600000)).client_probes?.[silent]), true);
+  const later = await claim("l1_client_4", now + 24 * 3600000 + 5000, silent);
+  assert.ok(later.card, "one probe again after the interval");
+  await releaseCard({ ...f.deps, harness: "memhub-in-turn:l1_client_4", cardId: later.card.card_id, leaseToken: later.card.lease_token, now: now + 24 * 3600000 + 6000 });
+  const normal = await claim("l1_client_5", now + 24 * 3600000 + 7000, "local-cli");
+  assert.ok(normal.card, "a client with an accepted submit is not blocked");
+  await releaseCard({ ...f.deps, harness: "memhub-in-turn:l1_client_5", cardId: normal.card.card_id, leaseToken: normal.card.lease_token, now: now + 24 * 3600000 + 8000 });
+  // The only card is now backed off (three unsubmitted in-turn leases), but the breaker must not name this client.
+  const other = await claim("l1_client_6", now + 24 * 3600000 + 9000, "remote-mcp:claude-user");
+  assert.notEqual(other.dispatch.reason, "client_no_submit", "another remote client on the same platform is not blocked");
+  const unknown = await claimInlineMaintenance({ stateRoot: f.stateRoot, runtime: f.runtime, projectId: "alpha", eventId: "l1_client_7", branchId: "main", now: now + 24 * 3600000 + 9500 });
+  assert.notEqual(unknown.dispatch.reason, "client_no_submit");
+});
+test("in-turn selection orders ready cards before backed-off ones and filters repeat expiries", async () => {
+  const { selectCard, clientNoSubmit } = await import("../dist/maintenance-control.js");
+  const now = Date.parse("2026-11-21T00:00:00Z");
+  const card = (id, created, extra = {}) => ({ card_id: id, key: id, kind: "l2_chunk", account_id: "acct", project_id: "alpha", status: "pending", attempts: 0, rejections: 0,
+    created_at: created, updated_at: created, est_tokens: 100, instructions: L2_INSTRUCTIONS, input: { items: [] }, allowed_refs: [], fingerprint: id, chunk: { index: 0, of: 1 }, ...extra });
+  const later = new Date(now + 3600000).toISOString();
+  const oldBackedOff = card("old", "2026-11-01T00:00:00Z", { inline_skips: 1, inline_retry_after: later });
+  const young = card("young", "2026-11-10T00:00:00Z");
+  const store = cards => ({ version: 1, cards, sets: cards.map(c => ({ set_id: "set-" + c.card_id, status: "open", card_ids: [c.card_id], account_id: "acct", project_id: "alpha" })), generation: {} });
+  const pick = (cards, ignore) => selectCard(store(cards), { projectId: "alpha", restrictProject: true, inlineSameTurn: true, inlineBranchId: "main", inlineIgnoreBackoff: ignore, inlineFallbackMaxSkips: 3 }, 8000, now)?.card_id;
+  assert.equal(pick([oldBackedOff, young], true), "young", "first card prefers a ready card over an older backed-off one");
+  assert.equal(pick([oldBackedOff], true), "old", "fallback to a backed-off card with few skips");
+  assert.equal(pick([{ ...oldBackedOff, inline_skips: 3 }], true), undefined, "never the fallback once it has expired unsubmitted repeatedly");
+  assert.equal(pick([oldBackedOff], false), undefined, "later cards in a turn respect backoff");
+  assert.equal(pick([{ ...oldBackedOff, inline_retry_after: new Date(now - 1).toISOString(), inline_skips: 5 }], true), "old", "backoff window over: offered again");
+  // The breaker counts only leases the client itself took.
+  const config = { client_no_submit_min_unsubmitted: 3, client_no_submit_window_days: 7 };
+  const e = (harness, outcome, client) => ({ ts: new Date(now - 1000).toISOString(), harness, outcome, ...(client ? { client } : {}) });
+  const logs = [1, 2, 3].flatMap(i => [e(`memhub-in-turn:${i}`, "leased", "remote-mcp"), e(`memhub-in-turn:${i}`, "expired")]);
+  assert.equal(clientNoSubmit(logs, "remote-mcp", config, now).blocked, true);
+  assert.equal(clientNoSubmit(logs, "local-cli", config, now).blocked, false);
+  assert.equal(clientNoSubmit([...logs, e("memhub-in-turn:4", "leased", "remote-mcp"), e("memhub-in-turn:4", "accepted")], "remote-mcp", config, now).blocked, false);
+  assert.equal(clientNoSubmit(logs, "remote-mcp", config, now + 8 * 86400000).blocked, false, "old expiries age out of the window");
+  assert.equal(clientNoSubmit(logs, undefined, config, now).blocked, false);
+});
+// 2026-11-22: remote MCP turns only record; a client that can isolate card work opts in with client_profile.execution=delegate.
+const { autoPushClientKey, clientNoSubmit: breakerFor, SELF_SUMMARY_HINT_LABEL } = await import("../dist/maintenance-control.js");
+const remoteSource = (agent = "probe-ua") => ({ platform: "remote-mcp", transport: "mcp", principalId: "cloudflare:test", connectionId: "cloudflare-managed-oauth", clientAgent: agent });
+const leasedCards = async f => (await readMaintenanceStore(f.stateRoot, "acct")).cards.filter(c => c.status === "leased");
+const cardTool = async (f, args) => { const r = await f.client.callTool({ name: "litsan_card", arguments: args });
+  assert.equal(r.isError, undefined, JSON.stringify(r)); return JSON.parse(r.content.map(c => c.text ?? "").join("")); };
+const eventOf = async (f, id) => (await listCaptureEvents(f.stateRoot, "acct", { eventId: id, limit: 1 }))[0];
+test("remote MCP turns get no pushed card without a delegate opt-in, and explicit next still works", async t => {
+  const f = await fixture(t, [job("remote-plain", 200, 1)]); await seedTimeline(f);
+  await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet" }); await ensureCards(f.deps);
+  f.runtime.source = remoteSource();
+  const recorded = await turnCall(f, "record", { project: "alpha", user_text: "Remote question", assistant_text: "Remote answer." });
+  assert.equal(recorded.inline_maintenance, undefined); assert.equal(recorded.maintenance, undefined);
+  const opened = await turnCall(f, "open", { project: "alpha", user_text: "Second remote question" });
+  assert.equal(opened.inline_maintenance, undefined);
+  const committed = await turnCall(f, "commit", { event_id: opened.event_id, project: "alpha", assistant_text: "Second remote answer." });
+  assert.equal(committed.inline_maintenance, undefined); assert.equal(committed.maintenance, undefined);
+  assert.equal((await leasedCards(f)).length, 0, "no remote turn may lease a card on its own");
+  // Telemetry only: User-Agent token and MCP clientInfo land on remote provenance; no opt-in is recorded.
+  const stored = await eventOf(f, recorded.event_id);
+  assert.equal(stored.provenance.client_agent, "probe-ua");
+  assert.equal(stored.provenance.client_name, "maintenance-client"); assert.equal(stored.provenance.client_version, "1");
+  assert.equal(stored.provenance.card_delegate, undefined);
+  // A card requested on purpose still works for the same client.
+  const third = await turnCall(f, "open", { project: "alpha", user_text: "Please distill now" });
+  const route = { action: "next", inline_turn_event: third.event_id };
+  const claim = await cardTool(f, route); assert.equal(claim.ok, true); assert.ok(claim.card);
+  const lease = (await readMaintenanceLog(f.stateRoot, "acct")).find(e => e.card_id === claim.card.card_id && e.outcome === "leased");
+  assert.equal(lease.client, undefined, "explicit claims are not counted by the pushed-card breaker");
+  const submitted = await cardTool(f, { ...route, action: "submit", card_id: claim.card.card_id, lease_token: claim.card.lease_token, answer: answer(claim.card) });
+  assert.equal(submitted.ok, true);
+});
+test("a remote delegate opt-in gets pushed cards under its own breaker key; hooked local turns are unchanged", async t => {
+  const f = await fixture(t, [job("remote-opt-in", 200, 1)]); await seedTimeline(f);
+  await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet" }); await ensureCards(f.deps);
+  // Local (hooked) record on its own queue: pushed card exactly as before, no remote telemetry.
+  const g = await fixture(t, [job("local-hooked", 200, 1)]); await seedTimeline(g);
+  await setMaintenanceConfig(g.stateRoot, { conversation_maintenance: "quiet" }); await ensureCards(g.deps);
+  const local = await turnCall(g, "record", { project: "alpha", user_text: "Local question", assistant_text: "Local answer." });
+  assert.ok(local.inline_maintenance?.card_id, "hooked turns keep their pushed card");
+  const localEvent = await eventOf(g, local.event_id);
+  assert.equal(localEvent.provenance.client_agent, undefined); assert.equal(localEvent.provenance.client_name, undefined);
+  assert.equal((await readMaintenanceLog(g.stateRoot, "acct")).find(e => e.card_id === local.inline_maintenance.card_id && e.outcome === "leased").client, "test-harness");
+  f.runtime.source = remoteSource();
+  const profile = { execution: "delegate", model: "Sonnet" }, key = autoPushClientKey(f.runtime.source, profile);
+  assert.equal(key, "remote-mcp:probe-ua|delegate|sonnet");
+  assert.equal(autoPushClientKey(f.runtime.source, { execution: "inline" }), undefined, "remote clients without the opt-in have no pushed-card key");
+  const recorded = await turnCall(f, "record", { project: "alpha", user_text: "Remote question", assistant_text: "Remote answer.", client_profile: profile });
+  const card = recorded.inline_maintenance; assert.ok(card?.card_id); assert.ok(card.input, JSON.stringify(card).slice(0, 300));
+  assert.equal((await eventOf(f, recorded.event_id)).provenance.card_delegate, key);
+  assert.equal((await readMaintenanceLog(f.stateRoot, "acct")).find(e => e.harness === `memhub-in-turn:${recorded.event_id}` && e.outcome === "leased").client, key);
+  // The isolated subagent submits through litsan_card; that accept counts for the opted-in key.
+  const submitted = await cardTool(f, { action: "submit", inline_turn_event: recorded.event_id, card_id: card.card_id, lease_token: card.lease_token, answer: answer(card) });
+  assert.equal(submitted.ok, true);
+  const config = await getMaintenanceConfig(f.stateRoot);
+  // The pushed card and its pushed review continuation (submitted by the test's auto-review) both count for this key.
+  const counted = breakerFor(await readMaintenanceLog(f.stateRoot, "acct"), key, config, Date.now());
+  assert.ok(counted.accepted >= 1); assert.equal(counted.blocked, false);
+});
+test("the pushed-card breaker trips and probes per opted-in client, and explicit work is never gated or counted", async t => {
+  const { f, claim } = await stallFixture(t, [job("remote-breaker", 200, 1)]);
+  const now = Date.now(), card = byAge((await readMaintenanceStore(f.stateRoot, "acct")).cards)[0];
+  const keyA = autoPushClientKey(remoteSource(), { execution: "delegate", model: "a" }), keyB = autoPushClientKey(remoteSource(), { execution: "delegate", model: "b" });
+  const seed = (harness, outcome, ts, client) => ({ ts: new Date(ts).toISOString(), account: "acct", card_id: card.card_id, kind: "l2_chunk", project: "alpha",
+    harness, profile: "inline", via: "direct", outcome, est_tokens: 100, answer_chars: 0, ...(client ? { client } : {}) });
+  const entries = [seed("memhub-in-turn:a-0", "leased", now - 7200000, keyA), seed("memhub-in-turn:a-0", "accepted", now - 7100000)];
+  for (let i = 0; i < 3; i++) entries.push(seed(`memhub-in-turn:b-${i}`, "leased", now - 3600000 + i, keyB), seed(`memhub-in-turn:b-${i}`, "expired", now - 3500000 + i));
+  // B also finished a card it claimed explicitly: that accept must not lift its pushed-card breaker.
+  entries.push(seed("memhub-in-turn:b-3", "leased", now - 3000000), seed("memhub-in-turn:b-3", "accepted", now - 2900000));
+  await appendMaintenanceLog(f.stateRoot, "acct", entries, now);
+  const config = await getMaintenanceConfig(f.stateRoot);
+  assert.equal(breakerFor(entries, keyB, config, now).blocked, true, "same User-Agent: B cannot ride on A's accepts");
+  assert.equal(breakerFor(entries, keyA, config, now).blocked, false);
+  const probe = await claim("l1_b_probe", now, keyB);
+  assert.ok(probe.card, "a blocked client gets one probe");
+  await releaseCard({ ...f.deps, harness: "memhub-in-turn:l1_b_probe", cardId: probe.card.card_id, leaseToken: probe.card.lease_token, now: now + 1000 });
+  const blocked = await claim("l1_b_blocked", now + 2000, keyB);
+  assert.equal(blocked.card, null); assert.equal(blocked.dispatch.reason, "client_no_submit");
+  const other = await claim("l1_a_ok", now + 3000, keyA);
+  assert.ok(other.card, "a submitting client sharing the User-Agent is not blocked");
+  await releaseCard({ ...f.deps, harness: "memhub-in-turn:l1_a_ok", cardId: other.card.card_id, leaseToken: other.card.lease_token, now: now + 4000 });
+  // Through the tools: B's opted-in open gets no pushed card, but an explicit next and submit still work.
+  f.runtime.source = remoteSource();
+  const opened = await turnCall(f, "open", { project: "alpha", user_text: "Remote B question", client_profile: { execution: "delegate", model: "b" } });
+  assert.equal(opened.inline_maintenance, undefined); assert.equal(opened.maintenance_dispatch.reason, "client_no_submit");
+  const route = { action: "next", inline_turn_event: opened.event_id };
+  const explicit = await cardTool(f, route); assert.equal(explicit.ok, true); assert.ok(explicit.card, "explicit next works while the breaker is on");
+  const submitted = await cardTool(f, { ...route, action: "submit", card_id: explicit.card.card_id, lease_token: explicit.card.lease_token, answer: answer(explicit.card) });
+  assert.equal(submitted.ok, true, "explicit submit works while the breaker is on");
+  assert.equal(breakerFor(await readMaintenanceLog(f.stateRoot, "acct"), keyB, config, Date.now()).blocked, true, "explicit accepts do not lift the breaker");
+  // One probe per interval: after 24 h the breaker lets B through again (the only card is done, so nothing is issued).
+  assert.notEqual((await claim("l1_b_later", now + 24 * 3600000 + 5000, keyB)).dispatch.reason, "client_no_submit");
+});
+test("turn_summary is stored on L1 as a self-report and reaches cards only as a labelled hint", async t => {
+  const f = await fixture(t, []); await seedTimeline(f);
+  await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet" });
+  const raw = args => f.client.callTool({ name: "litsan_turn", arguments: args });
+  assert.equal((await raw({ action: "record", project: "alpha", user_text: "Q", assistant_text: "A", turn_summary: "x".repeat(301) })).isError, true);
+  assert.equal((await raw({ action: "open", project: "alpha", user_text: "Q", turn_summary: "Opened." })).isError, true);
+  const summary = "Self hint: queue flag renamed.";
+  const rec = await turnCall(f, "record", { project: "alpha", user_text: "Please rename the queue flag", assistant_text: "Renamed the flag to cadence.", turn_summary: summary, inline_maintenance: false });
+  const event = await eventOf(f, rec.event_id);
+  assert.deepEqual(event.provenance.turn_summary, { text: summary, source_kind: "agent_inferred" });
+  assert.equal(event.assistant_text, "Renamed the flag to cadence.");
+  // A retried commit with another summary keeps the first one instead of conflicting.
+  await turnCall(f, "commit", { event_id: rec.event_id, project: "alpha", assistant_text: "Renamed the flag to cadence.", turn_summary: "Different.", inline_maintenance: false });
+  assert.equal((await eventOf(f, rec.event_id)).provenance.turn_summary.text, summary);
+  const ref = `l1:${rec.event_id}`;
+  const evidence = [{ ref, kind: "turn", layer: "L1", timestamp: event.timestamp, project_id: "alpha", user_text: event.user_text, assistant_text: event.assistant_text }];
+  await writeFile(join(f.stateRoot, "distillation", "jobs.json"), JSON.stringify({ version: 2, jobs: [{ job_id: "summary-job", account_id: "acct", target: "l2", scope: "project",
+    project_id: "alpha", status: "pending", reason: "manual", created_at: "2026-10-20T00:00:00Z", updated_at: "2026-10-20T00:00:00Z", evidence_hash: "summary-job", evidence_refs: [ref], evidence }] }));
+  await ensureCards(f.deps);
+  const opened = await turnCall(f, "open", { project: "alpha", user_text: "Next question", inline_maintenance: false });
+  const claimed = await cardTool(f, { action: "next", inline_turn_event: opened.event_id });
+  assert.ok(claimed.card);
+  assert.deepEqual(claimed.card.input.self_summary_hints, { label: SELF_SUMMARY_HINT_LABEL, hints: [{ ref, text: summary }] });
+  assert.ok(!JSON.stringify(claimed.card.input.items).includes("Self hint"), "the summary is never evidence");
+  assert.equal(claimed.card.answer_schema.properties.facts.items.properties.field.enum.includes("turn_summary"), false, "facts cannot quote it");
+  const stored = (await readMaintenanceStore(f.stateRoot, "acct")).cards.find(c => c.card_id === claimed.card.card_id);
+  assert.equal(stored.input.self_summary_hints, undefined, "hints are added at lease time, not stored");
+});
+// 2026-11-22: remote records name their project only when confident; otherwise ask the user once per chat.
+const { assignCaptureProjects } = await import("../dist/capture-project-assignments.js");
+const askText = "Please look at the deployment checklist we discussed and tell me what is still missing before release.";
+test("remote routing: confident project, keep_global, or ask the user once per echoed chat continuity", async t => {
+  const f = await fixture(t, []);
+  f.runtime.source = remoteSource();
+  // Confident project.
+  const named = await turnCall(f, "record", { project: "alpha", user_text: askText, assistant_text: "Checked the alpha list." });
+  assert.equal(named.project_id, "alpha"); assert.equal(named.project_resolution, undefined);
+  // Clearly casual: keep_global on the record itself, no question.
+  const casual = await turnCall(f, "record", { keep_global: true, user_text: "What is a good name for a houseplant that likes shade and needs little water?", assistant_text: "Try Fern." });
+  assert.equal(casual.project_id, null); assert.equal(casual.project_resolution, undefined);
+  const both = await f.client.callTool({ name: "litsan_turn", arguments: { action: "record", keep_global: true, project: "alpha", user_text: askText, assistant_text: "x" } });
+  assert.equal(both.isError, true, "project and keep_global together are refused");
+  // Neither: ask_user with the chat's continuity.
+  const first = await turnCall(f, "record", { user_text: askText, assistant_text: "Here is what is missing." });
+  assert.equal(first.project_id, null);
+  assert.equal(first.project_resolution.status, "ask_user");
+  assert.match(first.project_resolution.how_to_answer, new RegExp(`continuity_id=${first.continuity_id}`));
+  assert.ok(first.continuity_id.startsWith("memhub-unbound:"));
+  // The next turn of the same chat echoes the continuity: same chat, no second question.
+  const second = await turnCall(f, "record", { continuity_id: first.continuity_id, user_text: askText + " Also the rollback.", assistant_text: "Rollback noted." });
+  assert.equal(second.continuity_id, first.continuity_id); assert.equal(second.project_resolution, undefined, "asked at most once per chat");
+  // The user answers: assign the chat; earlier and later turns inherit it.
+  const answered = await turnCall(f, "assign", { project: "alpha", continuity_id: first.continuity_id });
+  assert.equal(answered.continuity_bound, true);
+  const later = await turnCall(f, "record", { continuity_id: first.continuity_id, user_text: askText + " One more thing.", assistant_text: "Done." });
+  assert.equal(later.project_id, "alpha", "later turns in the chat inherit the answer"); assert.equal(later.project_resolution, undefined);
+  for (const id of [first.event_id, second.event_id]) {
+    const { resolveCaptureProject } = await import("../dist/capture-project-resolution.js");
+    const resolved = await resolveCaptureProject(await eventOf(f, id), async ref => ["alpha", "beta"].includes(ref) ? ref : null, f.stateRoot);
+    assert.equal(resolved.projectId, "alpha", "earlier turns in the chat are assigned too");
+  }
+  // An invented server-style continuity is ignored and a new one issued.
+  const invented = await turnCall(f, "record", { continuity_id: "memhub-unbound:l1_made_up", user_text: askText, assistant_text: "ok" });
+  assert.notEqual(invented.continuity_id, "memhub-unbound:l1_made_up"); assert.ok(invented.continuity_reset);
+  assert.equal(invented.project_resolution.status, "ask_user", "a new chat may be asked once");
+  // Client-owned continuity keys keep working as before.
+  const own = await turnCall(f, "record", { continuity_id: "client-chat-7", user_text: askText, assistant_text: "ok" });
+  assert.equal(own.continuity_id, "client-chat-7"); assert.equal(own.continuity_reset, undefined);
+});
+test("hooked and local turns keep the previous project clarification", async t => {
+  const f = await fixture(t, []);
+  const local = await turnCall(f, "record", { user_text: askText, assistant_text: "Here is what is missing." });
+  assert.equal(local.project_id, null); assert.equal(local.project_resolution.status, "unresolved");
+  const echoed = await turnCall(f, "record", { continuity_id: "memhub-unbound:l1_local_any", user_text: askText, assistant_text: "ok" });
+  assert.equal(echoed.continuity_id, "memhub-unbound:l1_local_any", "local continuity keys are used as given");
+});
+test("a remote record naming an unknown project is stored unassigned and asks the user; local callers still get the error", async t => {
+  const f = await fixture(t, []);
+  f.runtime.source = remoteSource();
+  const rec = await turnCall(f, "record", { project: "shared-home", user_text: askText, assistant_text: "Noted, personal topic." });
+  assert.equal(rec.ok, true); assert.equal(rec.project_id, null);
+  assert.equal(rec.project_resolution.status, "ask_user"); assert.equal(rec.project_resolution.project_unknown, "shared-home");
+  assert.match(rec.project_resolution.how_to_answer, new RegExp(`continuity_id=${rec.continuity_id}`));
+  const stored = await eventOf(f, rec.event_id);
+  assert.equal(stored.capture_status, "complete"); assert.equal(stored.project_hint, undefined); assert.equal(stored.assistant_text, "Noted, personal topic.");
+  // Open then commit, both naming the unknown project: nothing is lost.
+  const opened = await turnCall(f, "open", { project: "no-such-project", user_text: askText });
+  const committed = await turnCall(f, "commit", { event_id: opened.event_id, project: "no-such-project", assistant_text: "Answer kept." });
+  assert.equal(committed.status, "complete"); assert.equal((await eventOf(f, opened.event_id)).assistant_text, "Answer kept.");
+  // A known project still routes normally.
+  assert.equal((await turnCall(f, "record", { project: "alpha", user_text: askText, assistant_text: "ok" })).project_id, "alpha");
+  // Local and hooked callers keep the explicit error.
+  f.runtime.source = { platform: harness, transport: "test" };
+  const local = await f.client.callTool({ name: "litsan_turn", arguments: { action: "record", project: "shared-home", user_text: askText, assistant_text: "x" } });
+  assert.equal(local.isError, true); assert.match(local.content[0].text, /unknown project/);
+});
+test("routing tiers: shared couple project, personal project, trivia keep_global, and unknown slugs on another account", async t => {
+  const f = await fixture(t, []);
+  const tools = (await f.client.listTools()).tools, desc = tools.find(x => x.name === "litsan_turn").description;
+  for (const phrase of ["litsan_project_list", "shared couple project", "personal project", "keep_global=true", "project_resolution"]) assert.ok(desc.includes(phrase), phrase);
+  assert.ok(!/shared-home|\bpersonal\b(?! project)/u.test(desc), "the description names no account-specific slug");
+  // An account that has a couple project and a personal project.
+  const resolve = f.runtime.projects.resolve;
+  f.runtime.projects.resolve = async (account, ref) => ["shared-home", "personal"].includes(ref) ? ref : resolve(account, ref);
+  f.runtime.source = remoteSource();
+  const couple = await turnCall(f, "record", { project: "shared-home", user_text: "Help me plan the anniversary trip we talked about together last week.", assistant_text: "Here is a plan." });
+  assert.equal(couple.project_id, "shared-home"); assert.equal(couple.project_resolution, undefined);
+  const own = await turnCall(f, "record", { project: "personal", user_text: "Which NVMe drive should I buy for my laptop, and will it fit the second slot?", assistant_text: "Check the M.2 length." });
+  assert.equal(own.project_id, "personal"); assert.equal(own.project_resolution, undefined);
+  const trivia = await turnCall(f, "record", { keep_global: true, user_text: "How many minutes should a soft-boiled egg cook if it starts in boiling water?", assistant_text: "About six." });
+  assert.equal(trivia.project_id, null); assert.equal(trivia.project_resolution, undefined);
+  // An account without those projects: the same slugs are kept unassigned and the user is asked.
+  f.runtime.projects.resolve = resolve;
+  for (const slug of ["shared-home", "personal"]) {
+    const missing = await turnCall(f, "record", { project: slug, user_text: "Which NVMe drive should I buy for my laptop, and will it fit the second slot?", assistant_text: "Check the M.2 length." });
+    assert.equal(missing.ok, true); assert.equal(missing.project_id, null);
+    assert.equal(missing.project_resolution.status, "ask_user"); assert.equal(missing.project_resolution.project_unknown, slug);
+  }
+});
+// 2026-11-23 r3: compact re-asks, batch next/submit.
+test("re-asking next for a delivered card returns a compact pointer; inline_load refetches; pointer-first leases still get input once", async t => {
+  const f = await fixture(t, [job("compact-resume", 200, 1)]); await seedTimeline(f);
+  await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet" }); await ensureCards(f.deps);
+  const opened = await turnCall(f, "open", { project: "alpha", user_text: "A user question", inline_maintenance: false });
+  const route = { action: "next", inline_turn_event: opened.event_id };
+  const first = await cardTool(f, route); assert.ok(first.card.input.items.length);
+  const again = await cardTool(f, route);
+  assert.equal(again.card.card_id, first.card.card_id); assert.equal(again.card.lease_token, first.card.lease_token);
+  assert.equal(again.card.input, undefined); assert.equal(again.card.input_omitted, true); assert.equal(again.dispatch.reason, "resumed");
+  const loads = async () => (await readMaintenanceLog(f.stateRoot, "acct")).filter(e => e.card_id === first.card.card_id && e.outcome === "loaded").length;
+  assert.equal(await loads(), 1, "the input is delivered and logged once");
+  const reloaded = await cardTool(f, { action: "inline_load", project: "alpha", inline_turn_event: opened.event_id, card_id: first.card.card_id, lease_token: first.card.lease_token });
+  assert.deepEqual(reloaded.card.input.items, first.card.input.items); assert.equal(await loads(), 2, "an explicit reload is the only extra load");
+  // A lease pushed as a pointer at open (no input yet) still gets its input on the first explicit next.
+  const g = await fixture(t, [job("pointer-first", 200, 1)]); await seedTimeline(g);
+  await setMaintenanceConfig(g.stateRoot, { conversation_maintenance: "quiet" }); await ensureCards(g.deps);
+  const pushed = await turnCall(g, "open", { project: "alpha", user_text: "Another user question" });
+  assert.ok(pushed.inline_maintenance?.card_id); assert.equal(pushed.inline_maintenance.input, undefined);
+  const claimed = await cardTool(g, { action: "next", inline_turn_event: pushed.event_id });
+  assert.equal(claimed.card.card_id, pushed.inline_maintenance.card_id); assert.ok(claimed.card.input.items.length);
+});
+test("batch next returns several cards with shared fields within the budget; submissions[] keeps per-card results", async t => {
+  const f = await fixture(t, []); await seedTimeline(f);
+  await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet" });
+  const jobs = [];
+  for (const id of ["batch-a", "batch-b", "batch-c"]) { jobs.push(job(id, 200, 1)); await writeFile(join(f.stateRoot, "distillation", "jobs.json"), JSON.stringify({ version: 2, jobs })); await ensureCards(f.deps); }
+  const ready = (await readMaintenanceStore(f.stateRoot, "acct")).cards.filter(c => c.kind === "l2_chunk" && c.status === "pending").length;
+  assert.ok(ready >= 2, `need several claimable cards (have ${ready})`);
+  const opened = await turnCall(f, "open", { project: "alpha", user_text: "Please drain the maintenance queue", inline_maintenance: false });
+  const route = { action: "next", inline_turn_event: opened.event_id };
+  const bad = async args => (await f.client.callTool({ name: "litsan_card", arguments: args })).isError;
+  assert.equal(await bad({ ...route, count: 6 }), true); assert.equal(await bad({ action: "next", count: 2 }), true);
+  const batch = await cardTool(f, { ...route, count: 3 });
+  assert.equal(batch.ok, true); assert.ok(batch.cards.length >= 2 && batch.cards.length <= 3, `batch size ${batch.cards.length}`);
+  assert.ok(batch.shared.instructions && batch.shared.answer_schema, "identical fields are listed once");
+  assert.ok(batch.cards.every(c => c.instructions === undefined && c.answer_schema === undefined && c.input.items.length && c.lease_token));
+  assert.equal(new Set(batch.cards.map(c => c.card_id)).size, batch.cards.length);
+  assert.ok(batch.cards.reduce((sum, c) => sum + c.est_tokens, 0) <= batch.dispatch.total_token_budget);
+  // Re-asking is idempotent and cheap.
+  const again = await cardTool(f, { ...route, count: 3 });
+  assert.deepEqual(again.cards.map(c => c.card_id).sort(), batch.cards.map(c => c.card_id).sort());
+  assert.ok(again.cards.every(c => c.input_omitted === true && c.input === undefined));
+  // One bad answer does not fail the others.
+  const store = await readMaintenanceStore(f.stateRoot, "acct");
+  const submissions = batch.cards.map((c, i) => ({ card_id: c.card_id, lease_token: c.lease_token,
+    answer: i === 1 ? { events: "not-an-array" } : withFacts(store.cards.find(x => x.card_id === c.card_id), answer({ ...c, allowed_refs: c.allowed_refs }, i)) }));
+  assert.equal(await bad({ action: "submit", inline_turn_event: opened.event_id, submissions, card_id: "x" }), true, "submissions and card_id together are refused");
+  const submitted = await cardTool(f, { action: "submit", inline_turn_event: opened.event_id, submissions });
+  assert.equal(submitted.results.length, submissions.length); assert.equal(submitted.ok, false);
+  assert.equal(submitted.results[0].ok, true); assert.equal(submitted.results[1].ok, false); assert.equal(submitted.results[1].retryable, true);
+  if (submitted.results[2]) assert.equal(submitted.results[2].ok, true);
+  assert.equal((await readMaintenanceStore(f.stateRoot, "acct")).cards.find(c => c.card_id === submissions[1].card_id).status, "leased", "the bad card keeps its lease for its one retry");
+  // Committing the turn releases every lease the batch still holds.
+  await turnCall(f, "commit", { event_id: opened.event_id, project: "alpha", assistant_text: "Done.", inline_maintenance: false });
+  assert.equal((await readMaintenanceStore(f.stateRoot, "acct")).cards.filter(c => c.status === "leased" && c.lease?.owner === `memhub-in-turn:${opened.event_id}`).length, 0);
+});
+// 2026-11-23 r3: owner-requested drains (batch next) are not limited by the daily automatic-card caps.
+test("a batch drain issues past the daily cap and is counted apart; single next keeps the cap", async t => {
+  const f = await fixture(t, []); await seedTimeline(f);
+  await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet", daily_card_cap: 1, daily_est_token_cap: 60000 });
+  const jobs = [];
+  for (const id of ["drain-a", "drain-b", "drain-c", "drain-d"]) { jobs.push(job(id, 200, 1)); await writeFile(join(f.stateRoot, "distillation", "jobs.json"), JSON.stringify({ version: 2, jobs })); await ensureCards(f.deps); }
+  // Single path: the first card of a turn is guaranteed, the continuation after it hits the daily cap.
+  const single = await turnCall(f, "open", { project: "alpha", user_text: "First question", inline_maintenance: false });
+  const route = { action: "next", inline_turn_event: single.event_id };
+  const first = await cardTool(f, route); assert.ok(first.card);
+  const submitted = await cardTool(f, { ...route, action: "submit", card_id: first.card.card_id, lease_token: first.card.lease_token, answer: answer(first.card) });
+  assert.equal(submitted.ok, true); assert.equal(submitted.inline_maintenance, undefined); assert.equal(submitted.dispatch.reason, "daily_cap");
+  const offered = (await readMaintenanceOfferState(f.stateRoot, "acct", Date.now())).cards_offered;
+  assert.ok(offered >= 1, "the automatic budget is used up");
+  await turnCall(f, "commit", { event_id: single.event_id, project: "alpha", assistant_text: "Done.", inline_maintenance: false });
+  // Drain path: a batch claim past the cap still issues, and does not touch cards_offered.
+  const drain = await turnCall(f, "open", { project: "alpha", user_text: "Please drain the maintenance queue now", inline_maintenance: false });
+  const batch = await cardTool(f, { action: "next", inline_turn_event: drain.event_id, count: 3 });
+  assert.ok(batch.cards.length >= 2, `batch past the cap still issues (${batch.cards.length})`);
+  const state = await readMaintenanceOfferState(f.stateRoot, "acct", Date.now());
+  assert.equal(state.cards_offered, offered, "drain claims leave cards_offered unchanged");
+  assert.equal(state.requested_cards, batch.cards.length);
+  assert.equal(state.requested_est_tokens, batch.cards.reduce((sum, c) => sum + c.est_tokens, 0));
+  const leased = (await readMaintenanceLog(f.stateRoot, "acct")).filter(e => e.harness === `memhub-in-turn:${drain.event_id}` && e.outcome === "leased");
+  assert.equal(leased.length, batch.cards.length); assert.ok(leased.every(e => e.requested_drain === true), "drain leases are marked in the card log");
+  assert.ok(!(await readMaintenanceLog(f.stateRoot, "acct")).some(e => e.harness === `memhub-in-turn:${single.event_id}` && e.requested_drain), "single claims are not marked");
+  // The per-turn limits still bound a drain.
+  assert.ok(batch.cards.reduce((sum, c) => sum + c.est_tokens, 0) <= batch.dispatch.total_token_budget);
+});
+test("release with inline_turn_event frees the turn's own in-turn lease; other owners and stale tokens stay refused", async t => {
+  const f = await fixture(t, [job("inline-release", 200, 1)]); await seedTimeline(f);
+  await setMaintenanceConfig(f.stateRoot, { conversation_maintenance: "quiet" }); await ensureCards(f.deps);
+  const opened = await turnCall(f, "open", { project: "alpha", user_text: "A user question", inline_maintenance: false });
+  const other = await turnCall(f, "open", { project: "alpha", user_text: "Another chat question", inline_maintenance: false });
+  const claim = await cardTool(f, { action: "next", inline_turn_event: opened.event_id, count: 1 });
+  const card = claim.cards[0]; assert.ok(card);
+  // Before r4 a release without the turn always failed on the owner check; it still does.
+  assert.equal((await cardTool(f, { action: "release", card_id: card.card_id, lease_token: card.lease_token })).ok, false);
+  assert.equal((await cardTool(f, { action: "release", inline_turn_event: other.event_id, card_id: card.card_id, lease_token: card.lease_token })).code, "lease_token_stale", "another turn cannot release it");
+  assert.equal((await cardTool(f, { action: "release", inline_turn_event: opened.event_id, card_id: card.card_id, lease_token: "wrong" })).code, "lease_token_stale");
+  assert.equal((await cardTool(f, { action: "release", inline_turn_event: "l1_missing", card_id: card.card_id, lease_token: card.lease_token })).code, "turn_unavailable");
+  const released = await cardTool(f, { action: "release", inline_turn_event: opened.event_id, card_id: card.card_id, lease_token: card.lease_token });
+  assert.equal(released.ok, true); assert.equal(released.status, "pending");
+  const stored = (await readMaintenanceStore(f.stateRoot, "acct")).cards.find(c => c.card_id === card.card_id);
+  assert.equal(stored.status, "pending"); assert.equal(stored.lease, undefined); assert.equal(stored.inline_skips, 1, "a skipped card backs off like any released in-turn lease");
+  assert.ok((await readMaintenanceLog(f.stateRoot, "acct")).some(e => e.card_id === card.card_id && e.outcome === "released" && e.harness === `memhub-in-turn:${opened.event_id}`));
 });

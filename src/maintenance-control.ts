@@ -1,13 +1,18 @@
+import { timed } from "./card-timing.js";
+import { resolveEffectiveStatus } from "./effective-status.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { MaintenanceCard, MaintenanceCardSet, MaintenanceLogEntry, MaintenanceRejectCode, L2ChunkAnswer, L2ChunkEvent, L2ChunkInput, MaintenanceReadonly, ClientProfile, MaintenanceCardKind, MaintenanceOfferTurn, MaintenanceOffer, MaintenanceApplyPorts, GapCheckInput } from "./contracts/maintenance.js";
+import type { MaintenanceCard, MaintenanceCardSet, MaintenanceLogEntry, MaintenanceRejectCode, L2ChunkAnswer, L2ChunkEvent, L2ChunkInput, MaintenanceReadonly, ClientProfile, MaintenanceCardKind, MaintenanceOfferTurn, MaintenanceOffer, MaintenanceApplyPorts, GapCheckInput, MaintenanceConfig } from "./contracts/maintenance.js";
 import type { MemoryVisualizationPayload } from "./contracts/project-map.js";
 import type { ArchitectureCognitiveMap } from "./contracts/project-model.js";
 import type { DistillationJob } from "./contracts/distillation.js";
 import type { TurnSessionWriter } from "./core/ports/memory.js";
 import { canonicalLayerTitle } from "./core/lifecycle/evidence-refs.js";
-import { withMaintenanceStore, readMaintenanceStore, readMaintenanceLog, type MaintenanceStore, getMaintenanceConfig, withMaintenanceOfferState, generationKey, markMaintenanceDirty, appendMaintenanceLog } from "./maintenance-store.js";
-import { listDistillationJobs, readDistillationJobsSnapshot, distillationJobsSignature, mutateMaintenanceJob, mutateMaintenanceJobs, withDistillationJobsBatch, outsideDistillationJobsBatch, flushDistillationJobs } from "./distillation-jobs.js";
+import { withMaintenanceStore, readMaintenanceStore, readMaintenanceLog, readMaintenanceOfferState, type MaintenanceStore, getMaintenanceConfig, withMaintenanceOfferState, generationKey, markMaintenanceDirty, appendMaintenanceLog } from "./maintenance-store.js";
+import { listCaptureEvents } from "./capture.js";
+import { cadenceAllowance, cadenceSummary, sourceDemand, compareL2Completion, DEFAULT_HOT_WINDOW_DAYS, cardActivityTimestamp, isHotCard, isHotJob, jobActivityTimestamp, type MaintenanceCardLane, type MaintenanceCardOrder } from "./core/maintenance/cadence.js";
+import { findDistillationJob, readDistillationJobsSnapshot, distillationJobsSignature, mutateMaintenanceJob, mutateMaintenanceJobs, withDistillationJobsBatch, outsideDistillationJobsBatch, flushDistillationJobs } from "./distillation-jobs.js";
+import { hasColdField } from "./cold-ledger.js";
 import { skipDistillationControl } from "./distillation-control.js";
 import { submitDistillationControl, type DistillationSubmitDeps } from "./distillation-submit.js";
 import { distillationRevisionBody, validateDurableMemoryContent } from "./distillation-contract.js";
@@ -22,7 +27,7 @@ import type { ProjectArchitectureSource } from "./architecture-source.js";
 import { normalizeClientProfile } from "./core/maintenance/profile.js";
 import { planL2Chunks, L2_INSTRUCTIONS } from "./core/maintenance/chunk.js";
 import { maintenanceBacklog } from "./core/maintenance/backlog.js";
-import { cardEstTokens } from "./core/maintenance/estimate.js";
+import { cardEstTokens, estimateTokens } from "./core/maintenance/estimate.js";
 import { structureFingerprint, chunkFingerprint, gapCheckFingerprint } from "./core/maintenance/structure-fingerprint.js";
 import { maintenanceGenerators } from "./core/maintenance/registry.js";
 import { currentTimelineBatchHash, TIMELINE_DIGEST_KEY } from "./core/maintenance/timeline-digest.js";
@@ -36,10 +41,44 @@ import { L2_CHUNK_ANSWER_SCHEMA } from "./core/maintenance/answers.js";
 
 export interface MaintenanceDeps { stateRoot: string; readVisualization?: typeof readMemoryControlData; completeBranchJob?: typeof completeBranchJobWithEvents; runtime: DistillationSubmitDeps & { architecture: DistillationSubmitDeps["architecture"] & Pick<ProjectArchitectureSource, "listProjectArchitectureMarkdown" | "getProjectCodeCitations">; memoryClient: DistillationSubmitDeps["memoryClient"] & TurnSessionWriter } }
 interface ClockInput { now?: number }
-interface Actor { harness?: string; profile?: ClientProfile | unknown }
+interface Actor { harness?: string; profile?: ClientProfile | unknown; client?: string }
 type Log = (entry: MaintenanceLogEntry) => void;
 const MERGE_HARNESS = "memhub-card-merge";
 export const inlineTurnOwner = (eventId: string) => `memhub-in-turn:${eventId}`;
+/** Stable key for the client that opened a turn: platform plus the User-Agent product token when known. */
+export const maintenanceClientKey = (source?: { platform?: string; clientAgent?: string }) =>
+  source?.platform ? source.platform + (source.clientAgent ? `:${source.clientAgent}` : "") : undefined;
+/** Remote MCP/CLI turns get no pushed card unless the client declares it processes cards in an isolated subagent. */
+export const remoteMaintenancePlatform = (platform?: string) => platform === "remote-mcp" || platform === "remote-cli";
+export const cardDelegateOptIn = (profile: unknown) =>
+  Boolean(profile && typeof profile === "object" && (profile as { execution?: unknown }).execution === "delegate");
+/**
+ * Breaker key for cards pushed by litsan_turn. Opted-in remote clients get their own key (opt-in plus the declared model),
+ * so a client that never submits cannot ride on another client's accepts through a shared User-Agent.
+ */
+export const autoPushClientKey = (source: { platform?: string; clientAgent?: string } | undefined, profile: unknown) => {
+  const base = maintenanceClientKey(source);
+  if (!base || !remoteMaintenancePlatform(source?.platform)) return base;
+  if (!cardDelegateOptIn(profile)) return undefined;
+  const model = (profile as { model?: unknown }).model;
+  return `${base}|delegate${typeof model === "string" && model.trim() ? `|${model.trim().toLowerCase().slice(0, 80)}` : ""}`;
+};
+const inlineLease = (lease: NonNullable<MaintenanceCard["lease"]>) => lease.owner.startsWith("memhub-in-turn:") || lease.inline_token_budget !== undefined;
+/**
+ * Clients that keep taking pushed in-turn cards but never submit one stop receiving pushed cards, except one probe per interval.
+ * Only leases logged with this client key count, matched per (owner, card): an accept of a card the client claimed explicitly
+ * with litsan_card next does not lift the breaker. Unsubmitted = those leases later expired or released.
+ */
+export function clientNoSubmit(logs: readonly MaintenanceLogEntry[], client: string | undefined, config: MaintenanceConfig, now: number) {
+  if (!client) return { blocked: false, unsubmitted: 0, accepted: 0 };
+  const since = new Date(now - config.client_no_submit_window_days * 86400000).toISOString();
+  const recent = logs.filter(e => e.ts >= since);
+  const pair = (e: MaintenanceLogEntry) => `${e.harness}\u0000${e.card_id}`;
+  const pushed = new Set(recent.filter(e => e.outcome === "leased" && e.client === client && e.harness.startsWith("memhub-in-turn:")).map(pair));
+  const accepted = recent.filter(e => e.outcome === "accepted" && pushed.has(pair(e))).length;
+  const unsubmitted = recent.filter(e => (e.outcome === "expired" || e.outcome === "released") && pushed.has(pair(e))).length;
+  return { blocked: accepted === 0 && unsubmitted >= config.client_no_submit_min_unsubmitted, unsubmitted, accepted };
+}
 
 const open = (c: MaintenanceCard) => c.status === "pending" || c.status === "leased";
 const cmp = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
@@ -47,7 +86,7 @@ function entry(card: MaintenanceCard, now: number, outcome: MaintenanceLogEntry[
   const profile = normalizeClientProfile(actor.profile);
   return { ts: new Date(now).toISOString(), account: card.account_id, card_id: card.card_id, kind: card.kind, project: card.project_id,
     ...(card.parent_job_id ? { parent_job_id: card.parent_job_id } : {}), harness: actor.harness ?? "mcp-harness", model: profile.model,
-    profile: profile.execution, via: profile.execution === "background" ? "worker" : "direct", outcome, est_tokens: card.est_tokens, answer_chars: 0, ...extra };
+    profile: profile.execution, via: profile.execution === "background" ? "worker" : "direct", outcome, est_tokens: card.est_tokens, answer_chars: 0, ...(actor.client ? { client: actor.client } : {}), ...extra };
 }
 function supersede(card: MaintenanceCard, now: number, log: Log, store: MaintenanceStore) {
   markMaintenanceDirty(store); card.status = "superseded"; card.updated_at = new Date(now).toISOString(); log(entry(card, now, "superseded"));
@@ -104,7 +143,7 @@ async function mergeSet(deps: MaintenanceDeps, store: MaintenanceStore, set: Mai
   const cards = set.card_ids.map(id => store.cards.find(c => c.card_id === id));
   if (set.status !== "open" || set.quality_blocked || !cards.length || cards.some(c => c?.status !== "accepted")) return;
   try {
-    let parent = (await listDistillationJobs(deps.stateRoot, deps.runtime.accountId)).find(j => j.job_id === set.parent_job_id);
+    let parent = await findDistillationJob(deps.stateRoot, deps.runtime.accountId, set.parent_job_id);
     if (!parent) throw new Error("merge parent unavailable");
     if (parent.status === "completed") {
       if (!await finishCoalesced(deps, store, set, now, log)) return "coalesced parent changed";
@@ -155,7 +194,7 @@ async function mergeSet(deps: MaintenanceDeps, store: MaintenanceStore, set: Mai
 
     const model = await buildProjectModel(deps.runtime, { stateRoot: deps.stateRoot, projectId: set.project_id, l2: [], todos: [] });
     const latest = [...model.revisions].sort((a, b) => cmp(a.committed_at, b.committed_at) || cmp(a.ref.split(":").at(-1)!, b.ref.split(":").at(-1)!)).at(-1);
-    const jobs = await listDistillationJobs(deps.stateRoot, deps.runtime.accountId);
+    const jobs = await readDistillationJobsSnapshot(deps.stateRoot, deps.runtime.accountId);
     const baseJob = latest ? jobs.find(j => `l2:${j.result_id}:${j.job_id}` === latest.ref) : undefined;
     const events = accepted.flatMap(c => (c.result as L2ChunkAnswer).events.map((event, eventIndex) => ({ chunkIndex: c.chunk!.index, eventIndex, event, cardId: c.card_id })));
     const content = parent.maintenance_merge_content ?? mergeChunkEvents({ baseContent: baseJob ? distillationRevisionBody(baseJob) : null,
@@ -251,7 +290,7 @@ function artifactSnapshot(store: MaintenanceStore, projectId: string) {
 function replanUntouchedL2(store: MaintenanceStore, jobs: readonly MaintenanceReadonly<DistillationJob>[], projectId: string, branchId: string, budget: number, now: number, log: Log) {
   const ready = store.cards.some(c => c.kind === "l2_chunk" && c.project_id === projectId && (c.branch_id ?? "main") === branchId &&
     open(c) && (!c.lease || Date.parse(c.lease.until) <= now) && sequentialReady(store, c) && currentCardView(c).est_tokens <= budget);
-  if (ready) return;
+  if (ready && budget < 5000) return;
   const generator = maintenanceGenerators.get("l2_chunk")!;
   for (const set of store.sets.filter(s => s.status === "open" && s.project_id === projectId && (s.branch_id ?? "main") === branchId)
     .sort((a, b) => cmp(a.created_at, b.created_at))) {
@@ -259,7 +298,7 @@ function replanUntouchedL2(store: MaintenanceStore, jobs: readonly MaintenanceRe
     if (!cards.length || cards.some(c => !c || c.kind !== "l2_chunk" || c.status !== "pending" || c.attempts || c.rejections || c.lease || c.result || c.requested_at)) continue;
     const existing = (cards as MaintenanceCard[]).sort((a, b) => (a.chunk?.index ?? -1) - (b.chunk?.index ?? -1));
     if (existing.some((c, i) => c.chunk?.index !== i || c.chunk.of !== existing.length) ||
-      !existing.some(c => currentCardView(c).est_tokens > budget) || !parentsMatch(set, jobs)) continue;
+      !(existing.some(c => currentCardView(c).est_tokens > budget) || budget >= 5000 && existing.length > 1) || !parentsMatch(set, jobs)) continue;
     const parents = parentIds(set).map(id => jobs.find(j => j.job_id === id));
     if (parents.some(j => !j || j.status !== "pending" || j.attempts || j.leased_by || j.leased_until)) continue;
     const evidence = [...new Map(parents.flatMap(j => j!.evidence).map(item => [item.ref, structuredClone(item)])).values()];
@@ -268,7 +307,8 @@ function replanUntouchedL2(store: MaintenanceStore, jobs: readonly MaintenanceRe
       jobs: [{ ...parents[0]!, evidence }], events: [], artifacts: artifactSnapshot(store, projectId),
       l2ChunkBudget: Math.max(500, budget - 400) }, now);
     const replacements = drafts.map(draft => makeCard({ ...draft, instructions: generator.instructions, answer_schema: generator.answerSchema }, now));
-    if (replacements.length <= existing.length || replacements.some(c => c.est_tokens > budget)) continue;
+    const splitting = existing.some(c => currentCardView(c).est_tokens > budget);
+    if ((splitting ? replacements.length <= existing.length : replacements.length >= existing.length) || replacements.some(c => c.est_tokens > budget)) continue;
     for (const card of existing) supersede(card, now, log, store);
     set.card_ids = replacements.map(c => c.card_id);
     store.cards.push(...replacements);
@@ -277,10 +317,10 @@ function replanUntouchedL2(store: MaintenanceStore, jobs: readonly MaintenanceRe
   }
 }
 
-async function ensureLocked(deps: MaintenanceDeps, store: MaintenanceStore, log: Log, checkpoint: () => Promise<void>, projectId: string | undefined, now: number, l2Only = false, l2ChunkBudget?: number, replanBranch?: string): Promise<void> {
-  return withDistillationJobsBatch(deps.stateRoot, () => generateLocked(deps, store, log, checkpoint, projectId, now, l2Only, l2ChunkBudget, replanBranch));
+async function ensureLocked(deps: MaintenanceDeps, store: MaintenanceStore, log: Log, checkpoint: () => Promise<void>, projectId: string | undefined, now: number, l2Only = false, l2ChunkBudget?: number, replanBranch?: string, hotOnlyCutoffMs?: number): Promise<void> {
+  return withDistillationJobsBatch(deps.stateRoot, () => generateLocked(deps, store, log, checkpoint, projectId, now, l2Only, l2ChunkBudget, replanBranch, hotOnlyCutoffMs));
 }
-async function generateLocked(deps: MaintenanceDeps, store: MaintenanceStore, log: Log, checkpoint: () => Promise<void>, projectId: string | undefined, now: number, l2Only: boolean, l2ChunkBudget?: number, replanBranch?: string): Promise<void> {
+async function generateLocked(deps: MaintenanceDeps, store: MaintenanceStore, log: Log, checkpoint: () => Promise<void>, projectId: string | undefined, now: number, l2Only: boolean, l2ChunkBudget?: number, replanBranch?: string, hotOnlyCutoffMs?: number): Promise<void> {
   const accountId = deps.runtime.accountId;
   // Retire cards created by the reverted code-review experiment without deleting their history.
   for (const card of store.cards) if (String(card.kind) === "code_change_review" && open(card) && (!projectId || card.project_id === projectId))
@@ -310,7 +350,8 @@ async function generateLocked(deps: MaintenanceDeps, store: MaintenanceStore, lo
     replanUntouchedL2(store, jobs, projectId, replanBranch, l2ChunkBudget, now, log);
   // Leave room for prior events and recent timeline headings added during load.
   const chunkBudget = l2ChunkBudget === undefined ? undefined : Math.max(500, l2ChunkBudget - 400);
-  const pending = jobs.filter(j => j.target === "l2" && j.project_id && (!projectId || j.project_id === projectId))
+  const pending = jobs.filter(j => j.target === "l2" && j.project_id && (!projectId || j.project_id === projectId) &&
+    (hotOnlyCutoffMs === undefined || jobActivityTimestamp(j) >= hotOnlyCutoffMs))
     .sort((a, b) => cmp(a.project_id!, b.project_id!) || cmp(a.created_at, b.created_at) || cmp(a.job_id, b.job_id));
   const abortedParents = new Set(store.sets.filter(s => initialOpen.has(s.set_id) && s.status === "aborted").flatMap(parentIds));
   const eligible = (job: MaintenanceReadonly<DistillationJob>) => job.status === "pending" && !job.attempts && !job.leased_by && !job.leased_until &&
@@ -364,9 +405,9 @@ async function generateLocked(deps: MaintenanceDeps, store: MaintenanceStore, lo
       if (card.fingerprint !== fence) supersede(card, now, log, store);
     }
     const storageIds = new Set(await deps.runtime.projects.storageIds(accountId, project.projectId));
-    // Digest every completed L2 revision ref: robust to equal commit timestamps.
+    // Digest every completed L2 revision ref: filter by project first and check cold metadata lazily.
     const revisionRefs = jobs.filter(j => j.status === "completed" && j.target === "l2" && j.result_kind === "l2" &&
-      j.result_id && j.result_content?.trim() && j.project_id && storageIds.has(j.project_id))
+      j.project_id && storageIds.has(j.project_id) && j.result_id && hasColdField(j as never, "result_content"))
       .map(j => `l2:${j.result_id}:${j.job_id}`).sort();
     const headRef = revisionRefs.length ? createHash("sha256").update(revisionRefs.join("\n")).digest("hex") : null;
     const marker = store.generation[generationKey(project.projectId)];
@@ -445,38 +486,67 @@ export async function ensureCards(input: MaintenanceDeps & ClockInput & { projec
   const now = input.now ?? Date.now();
   await withMaintenanceStore(input.stateRoot, input.runtime.accountId, now, (store, log, checkpoint) => ensureLocked(input, store, log, checkpoint, input.projectId, now));
 }
-async function summary(deps: { stateRoot: string; runtime: { accountId: string } }, store: MaintenanceStore, projectId: string | undefined, now: number, detailed = false) {
+async function summary(deps: { stateRoot: string; runtime: { accountId: string } }, store: MaintenanceStore, projectId: string | undefined, now: number, detailed = false, hotWindowDaysInput?: number) {
+  const hotWindowDays = hotWindowDaysInput ?? DEFAULT_HOT_WINDOW_DAYS;
   const scopedCards = store.cards.filter(c => !projectId || c.project_id === projectId);
   const sets = store.sets.filter(s => !projectId || s.project_id === projectId);
   const jobs = (await readDistillationJobsSnapshot(deps.stateRoot, deps.runtime.accountId)).filter(j => !projectId || j.project_id === projectId);
   const allLogs = (await readMaintenanceLog(deps.stateRoot, deps.runtime.accountId)).filter(e => !projectId || e.project === projectId);
   const backlog = maintenanceBacklog(scopedCards, sets, jobs, allLogs, now);
+  const opportunities = detailed ? (await readMaintenanceOfferState(deps.stateRoot, deps.runtime.accountId, now)).opportunities ?? [] : [];
   const cards = backlog.active_cards;
   const day = new Date(now).toISOString().slice(0, 10);
   const logs = allLogs.filter(e => e.ts.startsWith(day));
   const kinds = Object.fromEntries((["l2_chunk", "arch_link", "gap_check", "arch_review", "timeline_digest"] as const).map(kind => [kind, {
-    pending: cards.filter(c => c.kind === kind && (c.status === "pending" || (c.status === "leased" && Date.parse(c.lease!.until) <= now))).length,
+    pending: cards.filter(c => c.kind === kind && (resolveEffectiveStatus(c.status, c.lease?.until, now) === "pending")).length,
     ...(cards.some(c => c.kind === kind && c.status === "pending" && c.inline_retry_after && Date.parse(c.inline_retry_after) > now)
       ? { inline_deferred: cards.filter(c => c.kind === kind && c.status === "pending" && c.inline_retry_after && Date.parse(c.inline_retry_after) > now).length } : {}),
     requested_pending: cards.filter(c => c.kind === kind && open(c) && c.requested_at).length,
-    leased: cards.filter(c => c.kind === kind && c.status === "leased" && Date.parse(c.lease!.until) > now).length,
+    leased: cards.filter(c => c.kind === kind && resolveEffectiveStatus(c.status, c.lease?.until, now) === "leased").length,
     accepted_today: logs.filter(e => e.kind === kind && e.outcome === "accepted").length,
     rejected_today: logs.filter(e => e.kind === kind && e.outcome === "rejected").length
   }]));
-  const pending = cards.filter(c => c.status === "pending" || (c.status === "leased" && Date.parse(c.lease!.until) <= now));
+  const pending = cards.filter(c => resolveEffectiveStatus(c.status, c.lease?.until, now) === "pending");
+  const leased = cards.filter(c => resolveEffectiveStatus(c.status, c.lease?.until, now) === "leased");
+  const hotPending = pending.filter(c => isHotCard(c, now, hotWindowDays, sets));
+  const debtPending = pending.filter(c => !isHotCard(c, now, hotWindowDays, sets));
+  const hotLeased = leased.filter(c => isHotCard(c, now, hotWindowDays, sets));
+  const debtLeased = leased.filter(c => !isHotCard(c, now, hotWindowDays, sets));
+  const representedParents = new Set(sets.filter(s => s.status === "open").flatMap(parentIds));
+  const unmaterializedL2 = jobs.filter(j => j.target === "l2" && ["pending", "leased"].includes(j.status) && !representedParents.has(j.job_id));
+  const hotUnmaterialized = unmaterializedL2.filter(j => isHotJob(j, now, hotWindowDays));
+  const debtUnmaterialized = unmaterializedL2.filter(j => !isHotJob(j, now, hotWindowDays));
   const branchSetsOpen = sets.filter(s => s.status === "open" && Boolean(s.branch_id)).length;
-  return { account_id: deps.runtime.accountId, project_id: projectId ?? null, kinds, ...(detailed ? { l2_backlog: backlog.summary } : {}), oldest_pending_age_h: pending.length ? Math.round(Math.max(0, now - Math.min(...pending.map(c => Date.parse(c.created_at)))) / 36000) / 100 : 0,
+  return { account_id: deps.runtime.accountId, project_id: projectId ?? null, kinds,
+    lanes: {
+      hot_window_days: hotWindowDays,
+      hot: {
+        pending: hotPending.length,
+        l2_chunk_pending: hotPending.filter(c => c.kind === "l2_chunk").length,
+        leased: hotLeased.length,
+        unmaterialized_l2_jobs: hotUnmaterialized.length
+      },
+      debt: {
+        pending: debtPending.length,
+        l2_chunk_pending: debtPending.filter(c => c.kind === "l2_chunk").length,
+        arch_pending: debtPending.filter(c => c.kind === "arch_review" || c.kind === "arch_link" || c.kind === "gap_check").length,
+        leased: debtLeased.length,
+        unmaterialized_l2_jobs: debtUnmaterialized.length
+      }
+    },
+    ...(detailed ? { l2_backlog: backlog.summary,
+    conversation_cadence: cadenceSummary(opportunities.filter(o => !projectId || o.project === projectId), jobs, allLogs, now) } : {}), oldest_pending_age_h: pending.length ? Math.round(Math.max(0, now - Math.min(...pending.map(c => Date.parse(c.created_at)))) / 36000) / 100 : 0,
     split_jobs: { open: sets.filter(s => s.status === "open" && parentIds(s).every(id => jobs.some(j => j.job_id === id && ["pending", "leased"].includes(j.status)))).length, merged_today: sets.filter(s => s.status === "merged" && s.merged_at?.startsWith(day)).length, aborted: sets.filter(s => s.status === "aborted").length },
     ...(branchSetsOpen > 0 ? { branch_sets_open: branchSetsOpen } : {}),
     background_only_jobs: jobs.filter(j => j.status === "pending" && j.maintenance_background_only && (!projectId || j.project_id === projectId)).length,
     est_tokens_today: logs.filter(e => e.outcome === "accepted").reduce((sum, e) => sum + e.est_tokens, 0) };
 }
-export function queueStatus(input: { stateRoot: string; runtime: { accountId: string }; now?: number; projectId?: string; detailed?: boolean; dry: true }): ReturnType<typeof summary>;
-export function queueStatus(input: MaintenanceDeps & ClockInput & { projectId?: string; detailed?: boolean; dry?: boolean }): ReturnType<typeof summary>;
-export async function queueStatus(input: { stateRoot: string; runtime: { accountId: string }; now?: number; projectId?: string; detailed?: boolean; dry?: boolean }) {
+export function queueStatus(input: { stateRoot: string; runtime: { accountId: string }; now?: number; projectId?: string; detailed?: boolean; dry: true; hotWindowDays?: number }): ReturnType<typeof summary>;
+export function queueStatus(input: MaintenanceDeps & ClockInput & { projectId?: string; detailed?: boolean; dry?: boolean; hotWindowDays?: number }): ReturnType<typeof summary>;
+export async function queueStatus(input: { stateRoot: string; runtime: { accountId: string }; now?: number; projectId?: string; detailed?: boolean; dry?: boolean; hotWindowDays?: number }) {
   const now = input.now ?? Date.now();
   if (!input.dry) await ensureCards({ ...input, now } as MaintenanceDeps & ClockInput);
-  return summary(input, await readMaintenanceStore(input.stateRoot, input.runtime.accountId), input.projectId, now, input.detailed);
+  return summary(input, await readMaintenanceStore(input.stateRoot, input.runtime.accountId), input.projectId, now, input.detailed, input.hotWindowDays);
 }
 function sequentialReady(store: MaintenanceStore, card: MaintenanceCard): boolean {
   if (card.kind !== "l2_chunk") return true;
@@ -489,15 +559,33 @@ function priorEvents(store: MaintenanceStore, card: MaintenanceCard): NonNullabl
     .sort((a, b) => a.chunk!.index - b.chunk!.index)
     .flatMap(c => ((c.result as L2ChunkAnswer)?.events ?? []).map(event => ({ key: normalizeL2EventKey(event.date + " " + event.title_en), date: event.date, title_en: event.title_en })));
 }
+export const SELF_SUMMARY_HINT_LABEL = "Draft hints only: short self-reports the recording model wrote about its own turn (agent_inferred). " +
+  "Not evidence: never quote, cite or copy them; every claim must come from items.";
+/** Turn self-summaries stored on L1 provenance, shown to l2_chunk cards as labelled hints, never as evidence. */
+async function selfSummaryHints(deps: MaintenanceDeps, input: L2ChunkInput): Promise<L2ChunkInput["self_summary_hints"]> {
+  const hints: { ref: string; text: string }[] = [];
+  for (const item of input.items) {
+    if (!item.ref.startsWith("l1:")) continue;
+    const event = (await listCaptureEvents(deps.stateRoot, deps.runtime.accountId, { eventId: item.ref.slice(3), limit: 1 }).catch(() => []))[0];
+    const summary = event?.provenance?.turn_summary as { text?: unknown } | undefined;
+    if (summary && typeof summary.text === "string" && summary.text.trim()) hints.push({ ref: item.ref, text: summary.text.trim() });
+  }
+  return hints.length ? { label: SELF_SUMMARY_HINT_LABEL, hints } : undefined;
+}
 async function leaseInput(deps: MaintenanceDeps, store: MaintenanceStore, card: MaintenanceCard): Promise<MaintenanceCard["input"]> {
   if (card.kind !== "l2_chunk") return card.input;
-  if ((card.input as L2ChunkInput).stage === "review") return card.input;
+  const { self_summary_hints: _stale, ...stored } = card.input as L2ChunkInput;
+  const hints = await selfSummaryHints(deps, stored);
+  const withHints = (value: L2ChunkInput): L2ChunkInput => hints ? { ...value, self_summary_hints: structuredClone(hints) } : value;
+  const fits = (value: L2ChunkInput) => card.lease?.inline_token_budget === undefined || cardEstTokens({ ...card, input: value }) <= card.lease.inline_token_budget;
+  if (stored.stage === "review") return hints && fits(withHints(stored)) ? withHints(stored) : stored;
   const model = await buildProjectModel(deps.runtime, { stateRoot: deps.stateRoot, projectId: card.project_id, l2: [], todos: [] });
   const latest = [...model.revisions].sort((a, b) => cmp(a.committed_at, b.committed_at) || cmp(a.ref.split(":").at(-1)!, b.ref.split(":").at(-1)!)).at(-1);
-  const result: L2ChunkInput = { ...card.input as L2ChunkInput, prior_events: priorEvents(store, card), base_recent: datedL2Headings(latest?.content ?? "").slice(-5) };
+  let result: L2ChunkInput = withHints({ ...stored, prior_events: priorEvents(store, card), base_recent: datedL2Headings(latest?.content ?? "").slice(-5) });
   const cap = card.lease?.inline_token_budget;
-  // Dedup hints may shrink; source evidence must never be truncated to fit a lease.
+  // Hints may shrink or go; source evidence must never be truncated to fit a lease.
   if (cap !== undefined) {
+    if (result.self_summary_hints && !fits(result)) { const { self_summary_hints: _drop, ...rest } = result; result = rest; }
     while (result.base_recent?.length && cardEstTokens({ ...card, input: result }) > cap) result.base_recent.shift();
     while (result.prior_events?.length && cardEstTokens({ ...card, input: result }) > cap) result.prior_events.shift();
   }
@@ -510,20 +598,50 @@ function deferSkippedInline(card: MaintenanceCard, now: number): void {
   card.inline_skips = Math.min((card.inline_skips ?? 0) + 1, 8);
   card.inline_retry_after = new Date(now + Math.min(6 * 3600000, 300000 * 2 ** (card.inline_skips - 1))).toISOString();
 }
+/** A held lease re-requested by the same turn: identifiers only; the input was already delivered (inline_load reloads it). */
+function compactLease(card: MaintenanceCard) {
+  return { card_id: card.card_id, kind: card.kind, project_id: card.project_id, est_tokens: card.est_tokens, fingerprint: card.fingerprint,
+    lease_token: card.lease!.token, lease_until: card.lease!.until, resumed: true, input_omitted: true,
+    note: "Same card as already sent in this turn; submit it, or call inline_load with card_id, lease_token and inline_turn_event to fetch the input again." };
+}
 export async function claimInlineMaintenance(input: MaintenanceDeps & ClockInput & {
   projectId: string; eventId: string; branchId: string; profile?: unknown;
   allowVisible?: boolean; resumeOnly?: boolean; hydrate?: boolean;
+  /** autoPushClientKey(...) for cards pushed by litsan_turn or a submit continuation; enables the never-submits breaker. Explicit claims omit it. */
+  client?: string;
+  /** Explicit litsan_card next: a lease whose input this turn already received comes back as a compact pointer (reload with inline_load). */
+  compactResume?: boolean;
+  /** Explicit batch claim (1-5): returns cards[] within the turn's card and token allowance. */
+  count?: number;
 }) {
   const now = input.now ?? Date.now(), config = await getMaintenanceConfig(input.stateRoot), owner = inlineTurnOwner(input.eventId);
+  const requestedDrain = input.count !== undefined;
   return withMaintenanceOfferState(input.stateRoot, input.runtime.accountId, now, async state => {
     const store = await readMaintenanceStore(input.stateRoot, input.runtime.accountId);
     const held = store.cards.find(c => c.project_id === input.projectId && (c.branch_id ?? 'main') === input.branchId &&
       c.status === 'leased' && c.lease?.owner === owner && Date.parse(c.lease.until) > now);
-    const logs = (await readMaintenanceLog(input.stateRoot, input.runtime.accountId)).filter(e => e.harness === owner).sort((a, b) => a.ts.localeCompare(b.ts));
+    const allLogs = await readMaintenanceLog(input.stateRoot, input.runtime.accountId);
+    const logs = allLogs.filter(e => e.harness === owner).sort((a, b) => a.ts.localeCompare(b.ts));
     const leases = logs.filter(e => e.outcome === 'leased');
     const tokens = (cardId: string, fallback: number) => Math.max(fallback, ...logs.filter(e => e.card_id === cardId && e.outcome === 'loaded').map(e => e.est_tokens));
     const usedTokens = leases.filter(e => e.card_id !== held?.card_id).reduce((sum, e) => sum + tokens(e.card_id, e.est_tokens), 0);
     const jobs = await readDistillationJobsSnapshot(input.stateRoot, input.runtime.accountId);
+    const scopedJobs = jobs.filter(j => j.project_id === input.projectId && (j.branch_id ?? 'main') === input.branchId);
+    const opportunities = state.opportunities ??= [];
+    const opportunity = opportunities.find(o => o.event_id === input.eventId && o.project === input.projectId && o.branch_id === input.branchId);
+    const previous = opportunities.filter(o => o.project === input.projectId && o.branch_id === input.branchId && o.event_id !== input.eventId &&
+      (!opportunity || o.started_at < opportunity.started_at)).sort((a,b) => b.started_at.localeCompare(a.started_at))[0];
+    const sourceSince = opportunity?.source_window_since ?? previous?.started_at ?? new Date(now - 86400000).toISOString();
+    const demand = sourceDemand(scopedJobs, Date.parse(sourceSince));
+    const event = (await listCaptureEvents(input.stateRoot, input.runtime.accountId, { eventId: input.eventId, limit: 1 }))[0];
+    const currentTokens = event && !scopedJobs.some(j => j.evidence_refs.includes('l1:' + input.eventId))
+      ? estimateTokens([event.user_text, event.assistant_text, event.tool_summary, event.reasoning_summary].filter(Boolean).join('\n')) : 0;
+    const incomingTokens = demand.incoming_source_tokens + currentTokens;
+    const proposed = cadenceAllowance(incomingTokens, demand.pending_source_tokens + currentTokens,
+      scopedJobs.filter(j => j.target === 'l2' && ['pending','leased'].includes(j.status)).length);
+    // A growing capture may expand its allowance; review/queue changes cannot shrink or reset it.
+    const allowance = opportunity ? { limit: Math.max(opportunity.allowance.limit, proposed.limit),
+      totalTokens: Math.max(opportunity.allowance.totalTokens, proposed.totalTokens), timeMs: Math.max(opportunity.allowance.timeMs, proposed.timeMs) } : proposed;
     const backlog = maintenanceBacklog(store.cards.filter(c => c.project_id === input.projectId && (c.branch_id ?? 'main') === input.branchId),
       store.sets, jobs.filter(j => j.project_id === input.projectId && (j.branch_id ?? 'main') === input.branchId), [], now).summary;
     const profile = input.profile && typeof input.profile === "object" ? input.profile as ClientProfile : undefined;
@@ -532,26 +650,82 @@ export async function claimInlineMaintenance(input: MaintenanceDeps & ClockInput
     // Review carries the source and candidate; explicit client bounds still win.
     const dispatchProfile = reviewWaiting && profile?.max_card_tokens === undefined ? { ...profile, max_card_tokens: 8000 } : input.profile;
     const decision = inlineDispatchBudget({ profile: dispatchProfile, pending: backlog.pending_cards, oldestHours: backlog.oldest_pending_age_h,
-      usedCards: leases.length - (held ? 1 : 0), usedTokens, dailyCardsLeft: config.daily_card_cap - state.cards_offered + (held ? 1 : 0),
-      dailyTokensLeft: config.daily_est_token_cap - state.est_tokens_offered + (held ? tokens(held.card_id, held.est_tokens) : 0),
-      elapsedMs: leases.length ? now - Date.parse(leases[0]!.ts) : 0,
-      stopped: logs.some(e => ['rejected', 'released', 'expired'].includes(e.outcome)) });
+      allowance,
+      // A drain the owner asked for (batch next / batch-submit continuation) is not limited by the daily automatic-card caps.
+      usedCards: leases.length - (held ? 1 : 0), usedTokens,
+      dailyCardsLeft: requestedDrain ? Number.MAX_SAFE_INTEGER : config.daily_card_cap - state.cards_offered + (held ? 1 : 0),
+      dailyTokensLeft: requestedDrain ? Number.MAX_SAFE_INTEGER : config.daily_est_token_cap - state.est_tokens_offered + (held ? tokens(held.card_id, held.est_tokens) : 0),
+      // Opening the user's task is not model processing time; start when evidence is actually loaded.
+      elapsedMs: logs.some(e => e.outcome === 'loaded') ? now - Date.parse(logs.find(e => e.outcome === 'loaded')!.ts) : 0,
+      stopped: logs.some((e, index) => e.outcome === 'released' || ['rejected', 'expired'].includes(e.outcome) &&
+        !logs.slice(index + 1).some(later => later.card_id === e.card_id && later.outcome === 'accepted')) });
     const record = (reason: string, issued = leases.length, spent = usedTokens + (held ? tokens(held.card_id, held.est_tokens) : 0)) => {
       const dispatch = { at: new Date(now).toISOString(), project: input.projectId,
         limit: reason === 'no_card' ? 0 : decision.limit, issued, total_token_budget: decision.totalTokens, used_tokens: spent, backlog: backlog.pending_cards, reason };
       state.last_dispatches = [dispatch, ...(state.last_dispatches ?? []).filter(d => d.project !== input.projectId)].slice(0, 50);
+      const observed = { ...dispatch, event_id: input.eventId, branch_id: input.branchId, started_at: opportunity?.started_at ?? dispatch.at, source_window_since: sourceSince,
+        incoming_source_tokens: incomingTokens, pending_source_tokens: demand.pending_source_tokens,
+        pending_sources: demand.pending_sources, parent_jobs: backlog.parent_jobs, allowance };
+      state.opportunities = [...opportunities.filter(o => o.event_id !== input.eventId || o.project !== input.projectId || o.branch_id !== input.branchId), observed]
+        .filter(o => Date.parse(o.at) >= now - 30 * 86400000).slice(-500);
       return dispatch;
     };
     const disabled = config.conversation_maintenance === 'off' || config.conversation_maintenance === 'visible' && !input.allowVisible;
-    const reason = disabled ? 'setting_off' : config.opted_out_projects.includes(input.projectId) ? 'opted_out' : decision.reason;
+    // Only gate a fresh turn: a lease this turn already holds, or a continuation after a submit, is never cut off.
+    const breaker = !held && leases.length === 0 && input.client ? clientNoSubmit(allLogs, input.client, config, now) : undefined;
+    const lastProbe = input.client ? state.client_probes?.[input.client] : undefined;
+    const probe = Boolean(breaker?.blocked) && !(lastProbe && now - Date.parse(lastProbe) < config.client_probe_interval_h * 3600000);
+    const reason = disabled ? 'setting_off' : config.opted_out_projects.includes(input.projectId) ? 'opted_out' :
+      breaker?.blocked && !probe && decision.reason === 'ready' ? 'client_no_submit' : decision.reason;
     if (reason !== 'ready') {
       if (held && ['time_budget', 'setting_off', 'opted_out', 'token_budget', 'daily_cap', 'turn_cap', 'backoff'].includes(reason))
         await releaseCard({ ...input, harness: owner, cardId: held.card_id, leaseToken: held.lease!.token });
       return { ok: true, card: null, dispatch: record(reason) };
     }
+    const delivered = (cardId: string) => logs.some(e => e.card_id === cardId && e.outcome === 'loaded');
+    if (input.count !== undefined) {
+      const count = Math.max(1, Math.min(5, Math.trunc(input.count)));
+      const heldCards = store.cards.filter(c => c.project_id === input.projectId && (c.branch_id ?? 'main') === input.branchId &&
+        c.status === 'leased' && c.lease?.owner === owner && Date.parse(c.lease.until) > now);
+      // Re-asking while leases are held is idempotent: the same cards come back, compact once their input was delivered.
+      if (heldCards.length) {
+        const cards = [];
+        for (const held of heldCards) {
+          if (delivered(held.card_id)) { cards.push(compactLease(held)); continue; }
+          const loaded = await loadInlineCard({ ...input, inlineTurnId: input.eventId, inlineBranchId: input.branchId, cardId: held.card_id, leaseToken: held.lease!.token });
+          cards.push(loaded.ok && loaded.card ? { ...loaded.card, resumed: true } : compactLease(held));
+        }
+        return { ok: true, cards, dispatch: record('resumed') };
+      }
+      const cards: Record<string, unknown>[] = [];
+      let spent = usedTokens, issued = leases.length;
+      for (let i = 0; i < count; i++) {
+        const tokensLeft = decision.totalTokens - spent, cardsLeft = decision.limit - issued;
+        // Per-turn card and token limits still apply; the daily automatic caps do not (drains are counted separately below).
+        if (cardsLeft <= 0 || tokensLeft < 500) break;
+        const picked = await nextCard({ ...input, harness: owner, profile: { execution: 'inline' }, kinds: ['l2_chunk', 'timeline_digest', 'arch_review'],
+          leaseSeconds: 900, inlineL2MaxTokens: Math.min(decision.maxCardTokens, tokensLeft), inlineBranchId: input.branchId,
+          inlineIgnoreBackoff: issued === 0, inlineFallbackMaxSkips: config.inline_fallback_max_skips, noResume: true, requestedDrain: true });
+        if (!picked.card) break;
+        const loaded = await loadInlineCard({ ...input, inlineTurnId: input.eventId, inlineBranchId: input.branchId,
+          cardId: picked.card.card_id, leaseToken: picked.card.lease_token }).catch(() => ({ ok: false as const, code: "load_failed", card: undefined }));
+        const tokens = loaded.card?.est_tokens ?? picked.card.est_tokens;
+        if (!loaded.ok || !loaded.card || tokens > tokensLeft) {
+          await releaseCard({ ...input, harness: owner, cardId: picked.card.card_id, leaseToken: picked.card.lease_token });
+          break;
+        }
+        state.requested_cards = (state.requested_cards ?? 0) + 1; state.requested_est_tokens = (state.requested_est_tokens ?? 0) + tokens;
+        spent += tokens; issued++;
+        cards.push(loaded.card);
+      }
+      return { ok: true, cards, dispatch: record(cards.length ? 'issued' : backlog.pending_cards || backlog.unmaterialized_jobs ? 'no_eligible_card' : 'no_card', issued, spent) };
+    }
+    if (input.compactResume && held && delivered(held.card_id)) return { ok: true, card: compactLease(held), dispatch: record('resumed') };
     const selected = await nextCard({ ...input, harness: owner, profile: { execution: 'inline' },
       kinds: ['l2_chunk', 'timeline_digest', 'arch_review'], leaseSeconds: 900, inlineL2MaxTokens: decision.maxCardTokens,
-      inlineBranchId: input.branchId, resumeInlineOnly: input.resumeOnly, inlineIgnoreBackoff: leases.length === 0 });
+      inlineBranchId: input.branchId, resumeInlineOnly: input.resumeOnly, inlineIgnoreBackoff: leases.length === 0,
+      inlineFallbackMaxSkips: config.inline_fallback_max_skips, client: input.client });
+    if (probe && selected.card && !selected.resumed) state.client_probes = Object.fromEntries([...Object.entries(state.client_probes ?? {}).filter(([key]) => key !== input.client), [input.client!, new Date(now).toISOString()]].slice(-50));
     if (!selected.card) {
       if (held && input.hydrate) await releaseCard({ ...input, harness: owner, cardId: held.card_id, leaseToken: held.lease!.token });
       return { ok: true, card: null, dispatch: record(held ? 'token_budget' : backlog.pending_cards || backlog.unmaterialized_jobs ? 'no_eligible_card' : 'no_card') };
@@ -586,7 +760,7 @@ export async function loadInlineCard(input: MaintenanceDeps & ClockInput & { pro
   const card = store.cards.find(c => c.card_id === input.cardId);
   if (!card || !inlineEligible(card) || card.project_id !== input.projectId || (card.branch_id ?? "main") !== input.inlineBranchId ||
     card.status !== "leased" || !card.lease || card.lease.owner !== inlineTurnOwner(input.inlineTurnId) ||
-    card.lease.token !== input.leaseToken || Date.parse(card.lease.until) <= now || await currentFingerprint(input, card, store) !== card.fingerprint)
+    card.lease.token !== input.leaseToken || Date.parse(card.lease.until) <= now || await timed("fingerprint", () => currentFingerprint(input, card, store)) !== card.fingerprint)
     return { ok: false, code: "card_unavailable" };
   const cardInput = await leaseInput(input, store, card);
   const est_tokens = cardEstTokens({ ...card, input: cardInput });
@@ -618,11 +792,20 @@ function currentCardView(card: MaintenanceCard): MaintenanceCard {
   const estTokens = cardEstTokens(updated);
   return estTokens <= 8000 ? { ...updated, est_tokens: estTokens } : card;
 }
-function selectCard(store: MaintenanceStore, input: { cardId?: string; projectId?: string; kinds?: MaintenanceCardKind[]; restrictProject?: boolean; inline?: boolean; inlineBranchId?: string; inlineSameTurn?: boolean; inlineIgnoreBackoff?: boolean }, maxCardTokens: number, now: number) {
+/** Exported for unit tests only; callers go through nextCard/peekCard. */
+export function selectCard(store: MaintenanceStore, input: { cardId?: string; projectId?: string; kinds?: MaintenanceCardKind[]; restrictProject?: boolean; inline?: boolean; inlineBranchId?: string; inlineSameTurn?: boolean; inlineIgnoreBackoff?: boolean; inlineFallbackMaxSkips?: number; lane?: MaintenanceCardLane; hotWindowDays?: number; order?: MaintenanceCardOrder }, maxCardTokens: number, now: number) {
   const priority: Record<MaintenanceCardKind, number> = { l2_chunk: 0, arch_link: 1, gap_check: 2, timeline_digest: 3, arch_review: 4 };
+  const lane = input.lane ?? "all";
+  const hotWindowDays = input.hotWindowDays ?? DEFAULT_HOT_WINDOW_DAYS;
+  const effectiveOrder: MaintenanceCardOrder = input.order ?? (lane === "hot" ? "hot_first" : "default");
+  const backedOff = (c: MaintenanceCard) => Date.parse(c.inline_retry_after ?? "") > now;
+  // The first card of a turn may fall back to a backed-off card, but never to one that keeps expiring unsubmitted.
+  const fallback = (c: MaintenanceCard) => Boolean(input.inlineIgnoreBackoff) && (c.inline_skips ?? 0) < (input.inlineFallbackMaxSkips ?? 3);
+  const matchesLane = (c: MaintenanceCard) =>
+    lane === "all" ? true : lane === "hot" ? isHotCard(c, now, hotWindowDays, store.sets) : !isHotCard(c, now, hotWindowDays, store.sets);
   const available = store.cards.filter(c => open(c) && (!c.lease || Date.parse(c.lease.until) <= now) && sequentialReady(store, c) &&
     (input.inlineBranchId === undefined || (c.branch_id ?? "main") === input.inlineBranchId) &&
-    (!input.inlineSameTurn || inlineEligible(c) && (input.inlineIgnoreBackoff || !(Date.parse(c.inline_retry_after ?? "") > now))));
+    (!input.inlineSameTurn || inlineEligible(c) && (!backedOff(c) || fallback(c))));
   let card: MaintenanceCard | undefined;
   if (input.cardId) {
     card = available.find(c => c.card_id === input.cardId);
@@ -631,28 +814,40 @@ function selectCard(store: MaintenanceStore, input: { cardId?: string; projectId
     if (currentCardView(card).est_tokens > maxCardTokens || input.inline && card.kind === "l2_chunk") throw new Error("card_too_large");
   // An explicit project on next() is a filter, never just a preference (offers pass a pre-scoped store instead).
   } else card = available.filter(c => !(input.inline && c.kind === "l2_chunk") && (!input.kinds || input.kinds.includes(c.kind)) && currentCardView(c).est_tokens <= maxCardTokens &&
-      (!input.restrictProject || !input.projectId || c.project_id === input.projectId))
+      (!input.restrictProject || !input.projectId || c.project_id === input.projectId) && matchesLane(c))
     .sort((a, b) => Number(Boolean(b.requested_at)) - Number(Boolean(a.requested_at)) ||
-      (a.requested_at && b.requested_at ? cmp(a.requested_at, b.requested_at) : 0) || Number(b.project_id === input.projectId) - Number(a.project_id === input.projectId) ||
-      priority[a.kind] - priority[b.kind] || Number((b.input as L2ChunkInput).stage === "review") - Number((a.input as L2ChunkInput).stage === "review") || cmp(a.created_at, b.created_at) || cmp(a.card_id, b.card_id))[0];
+      (a.requested_at && b.requested_at ? cmp(a.requested_at, b.requested_at) : 0) ||
+      (input.inlineSameTurn ? Number(backedOff(a)) - Number(backedOff(b)) : 0) || Number(b.project_id === input.projectId) - Number(a.project_id === input.projectId) ||
+      priority[a.kind] - priority[b.kind] || compareL2Completion(a, b, store.cards, store.sets, now, effectiveOrder) ||
+      (effectiveOrder === "hot_first"
+        ? (cardActivityTimestamp(b, store.sets) - cardActivityTimestamp(a, store.sets) || cmp(b.created_at, a.created_at))
+        : effectiveOrder === "oldest"
+          ? (cardActivityTimestamp(a, store.sets) - cardActivityTimestamp(b, store.sets) || cmp(a.created_at, b.created_at))
+          : cmp(a.created_at, b.created_at)) ||
+      cmp(a.card_id, b.card_id))[0];
   return card;
 }
-export async function nextCard(input: MaintenanceDeps & ClockInput & Actor & { cardId?: string; projectId?: string; kinds?: MaintenanceCardKind[]; leaseSeconds?: number; inlineL2MaxTokens?: number; inlineBranchId?: string; resumeInlineOnly?: boolean; inlineIgnoreBackoff?: boolean }) {
+export async function nextCard(input: MaintenanceDeps & ClockInput & Actor & { cardId?: string; projectId?: string; kinds?: MaintenanceCardKind[]; leaseSeconds?: number; inlineL2MaxTokens?: number; inlineBranchId?: string; resumeInlineOnly?: boolean; inlineIgnoreBackoff?: boolean; inlineFallbackMaxSkips?: number; noResume?: boolean; requestedDrain?: boolean; lane?: MaintenanceCardLane; hotWindowDays?: number; order?: MaintenanceCardOrder }) {
   const now = input.now ?? Date.now(), profile = normalizeClientProfile(input.profile);
   const cap = input.inlineL2MaxTokens === undefined ? profile.max_card_tokens : Math.min(8000, input.inlineL2MaxTokens);
+  const hotWindowDays = input.hotWindowDays ?? DEFAULT_HOT_WINDOW_DAYS;
+  const l2Only = input.inlineL2MaxTokens !== undefined || Boolean(input.kinds?.length && input.kinds.every(k => k === "l2_chunk"));
+  const hotOnlyCutoffMs = input.lane === "hot" ? now - hotWindowDays * 86_400_000 : undefined;
   return withMaintenanceStore(input.stateRoot, input.runtime.accountId, now, async (store, log, checkpoint) => {
-    await ensureLocked(input, store, log, checkpoint, input.projectId, now, input.inlineL2MaxTokens !== undefined, input.inlineL2MaxTokens === undefined ? undefined : cap,
-      input.resumeInlineOnly ? undefined : input.inlineBranchId);
+    // Reserve space for the later review's source + candidate; a large review allowance is not an extraction target.
+    const chunkCap = input.inlineL2MaxTokens === undefined ? undefined : Math.min(cap, 5000);
+    await timed("prepare_queue", () => ensureLocked(input, store, log, checkpoint, input.projectId, now, l2Only, chunkCap,
+      input.resumeInlineOnly ? undefined : input.inlineBranchId, hotOnlyCutoffMs));
     if (input.inlineL2MaxTokens !== undefined && !input.resumeInlineOnly) {
       for (const card of store.cards) {
         if (card.project_id !== input.projectId || (card.branch_id ?? "main") !== input.inlineBranchId || card.status !== "leased" ||
-          !card.lease?.owner.startsWith("memhub-in-turn:") || Date.parse(card.lease.until) > now) continue;
+          !card.lease || !inlineLease(card.lease) || Date.parse(card.lease.until) > now) continue;
         log(entry(card, now, "expired", { harness: card.lease.owner, profile: { execution: "inline" } }));
         markMaintenanceDirty(store); deferSkippedInline(card, now); card.status = "pending";
         card.updated_at = new Date(now).toISOString(); delete card.lease;
       }
     }
-    const held = input.inlineL2MaxTokens !== undefined && input.harness ? store.cards.find(c => inlineEligible(c) &&
+    const held = input.inlineL2MaxTokens !== undefined && input.harness && !input.noResume ? store.cards.find(c => inlineEligible(c) &&
       c.project_id === input.projectId && (c.branch_id ?? "main") === input.inlineBranchId && c.status === "leased" &&
       c.lease && c.lease.owner === input.harness && Date.parse(c.lease.until) > now) : undefined;
     if (held) {
@@ -666,24 +861,28 @@ export async function nextCard(input: MaintenanceDeps & ClockInput & Actor & { c
       inline: profile.execution === "inline" && input.inlineL2MaxTokens === undefined };
     let card = input.resumeInlineOnly ? undefined : selectCard(store, selection, cap, now);
     if (!card && !input.resumeInlineOnly && input.inlineL2MaxTokens !== undefined && input.inlineBranchId === "main" && (input.kinds?.includes("arch_review") || input.kinds?.includes("timeline_digest"))) {
-      await ensureLocked(input, store, log, checkpoint, input.projectId, now, false, input.inlineL2MaxTokens === undefined ? undefined : cap);
+      await ensureLocked(input, store, log, checkpoint, input.projectId, now, false, chunkCap);
       card = selectCard(store, selection, cap, now);
     }
     if (card?.kind === "timeline_digest" && await currentFingerprint(input, card, store) !== card.fingerprint) {
       supersede(card, now, log, store);
       delete store.generation[generationKey(card.project_id)];
-      await ensureLocked(input, store, log, checkpoint, input.projectId, now, false, input.inlineL2MaxTokens === undefined ? undefined : cap);
+      await ensureLocked(input, store, log, checkpoint, input.projectId, now, false, chunkCap);
       card = input.cardId ? undefined : selectCard(store, selection, cap, now);
     }
-    if (!card) return { card: null, queue: await summary(input, store, input.projectId, now) };
+    if (!card) return { card: null, queue: await summary(input, store, input.projectId, now, false, hotWindowDays) };
     const view = currentCardView(card);
     card.instructions = view.instructions; card.est_tokens = view.est_tokens;
-    if (card.lease) log(entry(card, now, "expired", input));
+    if (card.lease) {
+      // An in-turn lease that ran out unsubmitted backs off even when it is picked up again right away.
+      log(entry(card, now, "expired", { harness: card.lease.owner, profile: { execution: card.lease.profile ?? "inline" } }));
+      if (inlineLease(card.lease)) deferSkippedInline(card, now);
+    }
     markMaintenanceDirty(store); card.status = "leased"; card.attempts++; card.updated_at = new Date(now).toISOString();
     const seconds = Number.isFinite(input.leaseSeconds) ? Math.max(30, Math.min(900, Math.trunc(input.leaseSeconds!))) : 300;
     card.lease = { token: randomUUID(), owner: input.harness ?? "mcp-harness", model: profile.model, profile: profile.execution,
       ...(input.inlineL2MaxTokens === undefined ? {} : { inline_token_budget: cap }), until: new Date(now + seconds * 1000).toISOString() };
-    log(entry(card, now, "leased", input));
+    log(entry(card, now, "leased", input, input.requestedDrain ? { requested_drain: true } : {}));
     const { card_id, kind, project_id, est_tokens, fingerprint, instructions, allowed_refs, answer_schema } = card;
     return { card: { card_id, kind, project_id, est_tokens, fingerprint, instructions,
       ...(input.inlineL2MaxTokens === undefined ? { input: await leaseInput(input, store, card) } : {}),
@@ -725,8 +924,8 @@ export async function submitCard(input: MaintenanceDeps & ClockInput & Actor & {
     if (!card) {
       log({ ts: new Date(now).toISOString(), account: input.runtime.accountId, card_id: input.cardId, kind: "arch_review", project: "<unknown>",
         harness: input.harness ?? "mcp-harness", profile: normalizeClientProfile(input.profile).execution, via: "direct", outcome: "rejected",
-        reason_code: "wrong_account", est_tokens: 0, answer_chars: 0 });
-      return { ok: false, code: "wrong_account", detail: "card unavailable for account" };
+        reason_code: "wrong_account", retryable: false, est_tokens: 0, answer_chars: 0 });
+      return { ok: false, code: "wrong_account", detail: "card unavailable for account", retryable: false };
     }
     if (input.inlineTurnId) {
       if (!inlineEligible(card)) return { ok: false, code: "unsupported_kind", detail: "card cannot run inside a user turn" };
@@ -740,16 +939,23 @@ export async function submitCard(input: MaintenanceDeps & ClockInput & Actor & {
     }
     let answerChars = 0;
     try { answerChars = JSON.stringify(input.answer)?.length ?? 0; } catch { /* validation reports non-JSON */ }
-    const reject = async (code: MaintenanceRejectCode, detail: string) => {
-      log(entry(card, now, "rejected", input, { reason_code: code, detail, answer_chars: answerChars }));
-      if (["wrong_account", "wrong_project", "card_not_leased", "lease_expired", "lease_token_stale"].includes(code)) return { ok: false, code, detail };
-      markMaintenanceDirty(store); card.rejections++; card.updated_at = new Date(now).toISOString();
-      // One same-turn format correction avoids a new claim; never extend the lease or relax evidence validation.
-      if (input.inlineTurnId && card.kind === "l2_chunk" && card.status === "leased" && card.rejections === 1 &&
-        ["schema_invalid", "bilingual_missing", "oversize"].includes(code)) {
-        return { ok: false, code, detail, retryable: true, lease_retained: true,
-          next_action: "Correct the answer using answer_schema and resubmit once with the same identifiers. Do not claim another card.", answer_schema: card.answer_schema };
+    const leaseHash = createHash("sha256").update(input.leaseToken).digest("hex");
+    const reject = async (code: MaintenanceRejectCode, detail: string, rule?: string, fixable = false) => {
+      // A format/length problem keeps the lease for exactly one corrected resubmit per in-turn lease (= per card per turn).
+      // Content problems never qualify; never extend the lease or relax evidence validation.
+      const retry = fixable && Boolean(input.inlineTurnId) && card.status === "leased" && Boolean(card.lease) &&
+        card.lease!.token === input.leaseToken && card.format_retry_lease !== leaseHash &&
+        !["wrong_account", "wrong_project", "card_not_leased", "lease_expired", "lease_token_stale"].includes(code);
+      log(entry(card, now, "rejected", input, { reason_code: code, detail, answer_chars: answerChars, ...(rule ? { rule } : {}), retryable: retry }));
+      if (["wrong_account", "wrong_project", "card_not_leased", "lease_expired", "lease_token_stale"].includes(code)) return { ok: false, code, detail, retryable: false };
+      markMaintenanceDirty(store); card.updated_at = new Date(now).toISOString();
+      // A retried format slip is logged but does not count toward the three-strike quality block.
+      if (retry) {
+        card.format_retry_lease = leaseHash;
+        return { ok: false, code, detail, ...(rule ? { rule } : {}), retryable: true, lease_retained: true,
+          next_action: "Correct only the named field and resubmit once with the same identifiers. Do not claim another card.", answer_schema: card.answer_schema };
       }
+      card.rejections++;
       if (code === "stale_fingerprint" && card.kind === "l2_chunk") {
         const set = store.sets.find(s => s.status === "open" && s.card_ids.includes(card.card_id));
         if (set) await abortSet(input, store, set, now, log);
@@ -763,7 +969,7 @@ export async function submitCard(input: MaintenanceDeps & ClockInput & Actor & {
           else await abortSet(input, store, set, now, log, true);
         }
       }
-      return { ok: false, code, detail };
+      return { ok: false, code, detail, ...(rule ? { rule } : {}), retryable: false };
     };
     const ctx = { accountId: input.runtime.accountId, project: input.project, workspaceProject: input.workspaceProject,
       now, leaseToken: input.leaseToken, harness: input.harness ?? "mcp-harness" };
@@ -772,12 +978,13 @@ export async function submitCard(input: MaintenanceDeps & ClockInput & Actor & {
     const contextualCard = card.kind === "l2_chunk" ? { ...card, input: { ...card.input, prior_events: priorEvents(store, card) } } : card;
     const validationCard = card.status === "superseded" && card.lease ? { ...contextualCard, status: "leased" as const } : contextualCard;
     let checked = validateCardAnswer(validationCard, input.answer, card.status === "superseded" ? { ...ctx, fingerprint: "<stale>" } : ctx);
-    if (!checked.ok) return reject(checked.code, checked.detail);
-    const fingerprint = await currentFingerprint(input, card, store);
+    if (!checked.ok) return reject(checked.code, checked.detail, checked.rule, checked.fixable);
+    const fingerprint = await timed("fingerprint", () => currentFingerprint(input, card, store));
     checked = validateCardAnswer(contextualCard, input.answer, { ...ctx, fingerprint });
-    if (!checked.ok) return reject(checked.code, checked.detail);
+    if (!checked.ok) return reject(checked.code, checked.detail, checked.rule, checked.fixable);
+    const repairs = checked.repairs;
     try { for (const field of textFields(checked.normalized)) if (field.trim()) validateDurableMemoryContent(field); }
-    catch { return reject("contaminated", "answer contains unsafe durable-memory text"); }
+    catch { return reject("contaminated", "answer contains unsafe durable-memory text", "contaminated"); }
     const answer = checked.normalized;
     const generator = maintenanceGenerators.get(card.kind);
     if (!generator) return reject("unsupported_kind", "no generator registered for this kind");
@@ -818,21 +1025,21 @@ export async function submitCard(input: MaintenanceDeps & ClockInput & Actor & {
       }
     };
     const actor = { harness: card.lease!.owner, model: card.lease!.model, profile: card.lease!.profile ?? "inline" as const };
-    const applied = await generator.apply(card, answer, ports, actor, now);
+    const applied = await timed("apply", () => generator.apply(card, answer, ports, actor, now));
     if (!applied.ok) return reject(applied.code, applied.detail);
     markMaintenanceDirty(store); card.status = "accepted"; card.result = answer; card.accepted_at = new Date(now).toISOString(); card.updated_at = card.accepted_at;
-    delete card.inline_skips; delete card.inline_retry_after;
+    delete card.inline_skips; delete card.inline_retry_after; delete card.format_retry_lease;
     if (input.inlineTurnId) card.inline_receipt = { event_id: input.inlineTurnId, lease_hash: createHash("sha256").update(input.leaseToken).digest("hex") };
     delete card.lease;
     // Refill the bounded link batch on the next pull, without rebuilding between sibling cards.
     if (card.kind === "arch_link" && !store.cards.some(c => c.project_id === card.project_id && c.kind === "arch_link" && open(c)))
       delete store.generation[generationKey(card.project_id)];
-    log(entry(card, now, "accepted", { harness: actor.harness, profile: { execution: actor.profile, model: actor.model } }, { answer_chars: answerChars }));
+    log(entry(card, now, "accepted", { harness: actor.harness, profile: { execution: actor.profile, model: actor.model } }, { answer_chars: answerChars, ...(repairs ? { repairs } : {}) }));
     // Save acceptance before attempting a merge; recover from a crashed Core call on next/ensure.
     await checkpoint();
     const set = store.sets.find(s => s.card_ids.includes(card.card_id) && s.status === "open");
-    const mergeError = set ? await mergeSet(input, store, set, now, log, checkpoint) : undefined;
-    return { ok: true, card_id: card.card_id, status: card.status, ...(set ? { set_status: set.status } : {}), ...(mergeError ? { merge_error: mergeError } : {}) };
+    const mergeError = set ? await timed("merge", () => mergeSet(input, store, set, now, log, checkpoint)) : undefined;
+    return { ok: true, card_id: card.card_id, status: card.status, ...(repairs ? { repairs } : {}), ...(set ? { set_status: set.status } : {}), ...(mergeError ? { merge_error: mergeError } : {}) };
   });
 }
 export async function releaseCard(input: MaintenanceDeps & ClockInput & Actor & { cardId: string; leaseToken: string }) {
@@ -843,7 +1050,7 @@ export async function releaseCard(input: MaintenanceDeps & ClockInput & Actor & 
     if (card.status !== "leased" || !card.lease) return { ok: false, code: "card_not_leased" };
     if (card.lease.token !== input.leaseToken || (input.harness !== undefined && card.lease.owner !== input.harness)) return { ok: false, code: "lease_token_stale" };
     markMaintenanceDirty(store);
-    if (card.lease.owner.startsWith("memhub-in-turn:")) deferSkippedInline(card, now);
+    if (inlineLease(card.lease)) deferSkippedInline(card, now);
     card.status = "pending"; card.updated_at = new Date(now).toISOString(); delete card.lease;
     log(entry(card, now, "released", input));
     return { ok: true, card_id: card.card_id, status: card.status };

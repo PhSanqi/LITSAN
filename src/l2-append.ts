@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { mainL2Head } from "./branch-drafts.js";
 import { distillationRevisionBody } from "./distillation-contract.js";
-import { listDistillationJobs, enqueueDerivedDistillationJob, leaseDistillationJob, mutateMaintenanceJob } from "./distillation-jobs.js";
+import { readDistillationJobsSnapshot, enqueueDerivedDistillationJob, leaseDistillationJob, mutateMaintenanceJob, type DistillationEvidenceItem } from "./distillation-jobs.js";
 import { mergeChunkEvents } from "./core/maintenance/merge-l2.js";
 import { submitDistillationControl, type DistillationSubmitDeps } from "./distillation-submit.js";
 import { resolveToolScope } from "./context-router.js";
@@ -19,7 +19,7 @@ export interface L2AppendDeps { stateRoot: string; runtime: DistillationSubmitDe
 
 export async function commitL2Append(deps: unknown, input: { projectId: string; events: L2ChunkEvent[]; provenance: L2AppendProvenance; now?: Date }): Promise<L2AppendResult> {
   const { stateRoot, runtime } = deps as L2AppendDeps;
-  const jobs = await listDistillationJobs(stateRoot, runtime.accountId);
+  const jobs = await readDistillationJobsSnapshot(stateRoot, runtime.accountId);
   const sourceIds = [...new Set(input.provenance.source_job_ids)].sort();
   const normalizedEvents = input.events.map(event => [event.date, event.title_en, event.title_zh, event.body_en, event.body_zh]
     .map(value => value.normalize("NFKC").trim()).concat([...event.evidence_refs].sort()));
@@ -52,7 +52,7 @@ export async function commitL2Append(deps: unknown, input: { projectId: string; 
     return source;
   });
   if (!merged.appended) return { committed: false, appended: 0, dropped_duplicates: merged.dropped_duplicates };
-  const evidence = [...new Map(sources.flatMap(j => j.evidence).map(e => [e.ref, e])).values()];
+  const evidence = [...new Map(sources.flatMap(j => j.evidence).map(e => [e.ref, structuredClone(e) as DistillationEvidenceItem])).values()];
   // Reuse the restructure carry-forward envelope; normal L2 jobs still require L1.
   if (head) evidence.unshift({ ref: headRef!, kind: "memory", layer: "L2",
     timestamp: head.result_committed_at ?? head.completed_at ?? head.updated_at, project_id: head.project_id!,

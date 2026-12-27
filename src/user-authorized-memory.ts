@@ -4,10 +4,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { validateDurableMemoryContent } from "./distillation-contract.js";
 import {
   distillationResultTimestamp,
-  listDistillationJobs,
+  readDistillationJobsSnapshot,
   recordCompletedDistillationRevision,
   type DistillationEvidenceItem,
-  type DistillationJob
+  type JobView
 } from "./distillation-jobs.js";
 import { hydrateMemoryEvidence } from "./memory-hydration.js";
 
@@ -280,21 +280,21 @@ async function canonicalRevisionRef(
   activeCoreItems: Record<string, unknown>[]
 ): Promise<string | null> {
   const activeIds = new Set(activeCoreItems.map((item) => item.id).filter((id): id is string => typeof id === "string"));
-  let latest: DistillationJob | undefined;
-  for (const job of await listDistillationJobs(stateRoot, accountId)) {
-    if (job.status !== "completed" ||
-        job.target !== kind ||
-        job.result_kind !== kind ||
-        (job.project_id ?? null) !== projectId ||
-        !job.result_id || !activeIds.has(job.result_id) ||
-        !job.result_content?.trim() ||
-        !distillationResultTimestamp(job)) continue;
-    if (!latest || compareCompletedRevision(job, latest) > 0) latest = job;
-  }
+  const candidates = (await readDistillationJobsSnapshot(stateRoot, accountId))
+    .filter((job) =>
+      job.status === "completed" &&
+      job.target === kind &&
+      job.result_kind === kind &&
+      (job.project_id ?? null) === projectId &&
+      Boolean(job.result_id && activeIds.has(job.result_id)) &&
+      Boolean(distillationResultTimestamp(job)))
+    .sort((a, b) => compareCompletedRevision(b, a));
+  // Inspect newest first so ColdLedger v3 only hydrates the active canonical revision.
+  const latest = candidates.find((job) => Boolean(job.result_content?.trim()));
   return latest ? `${kind}:${latest.result_id}:${latest.job_id}` : null;
 }
 
-function compareCompletedRevision(a: DistillationJob, b: DistillationJob): number {
+function compareCompletedRevision(a: JobView, b: JobView): number {
   return distillationResultTimestamp(a)!.localeCompare(distillationResultTimestamp(b)!) ||
     a.created_at.localeCompare(b.created_at) ||
     a.job_id.localeCompare(b.job_id);

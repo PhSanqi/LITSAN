@@ -229,7 +229,7 @@ export async function unfinishedDistillationJobsForProject(
   for (const job of jobs) {
     if (job.scope !== "project" || !job.project_id || job.status === "completed") continue;
     const canonical = await runtime.projects.resolve(runtime.accountId, job.project_id);
-    if (job.project_id === projectId || canonical === projectId) blockers.push(job);
+    if (job.project_id === projectId || canonical === projectId) blockers.push(structuredClone(job) as DistillationJob);
   }
   return blockers;
 }

@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
+import { hasLazyPayload } from "./cold-ledger.js";
 import type { ProjectReader } from "./core/ports/projects.js";
+import type { MaintenanceReadonly } from "./contracts/maintenance.js";
 import type {
   DistilledCanonicalTime,
   DistilledFactMetadata,
   DistilledFactMetadataSet,
   DistilledFactParent,
   DistillationEvidenceItem,
-  DistillationJob,
   DistillationTarget
 } from "./contracts/distillation.js";
 
@@ -229,7 +230,7 @@ export function verifiedFactEvidenceRefs(input: {
   projectId: string | null;
   projectStorageIds?: readonly string[];
   evidence: readonly DistillationEvidenceItem[];
-  jobs: readonly DistillationJob[];
+  jobs: readonly import("./distillation-jobs.js").JobView[];
   asOf?: string;
 }): string[] {
   const layer = input.kind === "l2" ? "L1" : input.kind === "l3" ? "L2" : undefined;
@@ -244,7 +245,13 @@ export function verifiedFactEvidenceRefs(input: {
       if (job.account_id !== input.accountId || !job.project_id || !projectIds.has(job.project_id) ||
           job.status !== "completed" || job.target !== "l2" || job.result_kind !== "l2" ||
           Number.isNaN(cutoff) || !Number.isFinite(timestamp) || timestamp >= cutoff) continue;
-      refs.push(...job.evidence.filter((item) => item.layer === "L1").map((item) => item.ref));
+      // ColdLedger v3 stores evidence_refs hot on every completed L2 row; avoid
+      // hydrating hundreds of historical cold evidence arrays just to read l1:* refs.
+      if (hasLazyPayload(job) && Array.isArray(job.evidence_refs)) {
+        refs.push(...job.evidence_refs.filter((ref) => ref.startsWith("l1:")));
+      } else {
+        refs.push(...job.evidence.filter((item) => item.layer === "L1").map((item) => item.ref));
+      }
     }
   }
   return unique(refs);
@@ -264,25 +271,29 @@ export async function factProjectStorageIds(
 }
 
 export function filterFactMetadataEvidence(
-  metadata: DistilledFactMetadataSet | undefined,
+  metadata: MaintenanceReadonly<DistilledFactMetadataSet> | undefined,
   verifiedRefs: readonly string[]
 ): DistilledFactMetadataSet | undefined {
   if (!metadata) return undefined;
   const allowed = new Set(verifiedRefs);
-  const facts = metadata.facts.map((fact) => ({
+  const facts: DistilledFactMetadata[] = metadata.facts.map((fact) => ({
     ...fact,
+    ...(fact.canonical_time ? { canonical_time: { ...fact.canonical_time } } : {}),
+    ...(fact.supersedes ? { supersedes: { ...fact.supersedes } } : {}),
     evidence_refs: fact.evidence_refs.filter((ref) => allowed.has(ref))
   })).filter((fact) => fact.evidence_refs.length > 0);
   if (facts.length === 0) return undefined;
   const ids = new Set(facts.map((fact) => fact.fact_id));
   return {
-    ...metadata,
+    version: metadata.version,
+    layer: metadata.layer,
     facts: facts.map((fact) => {
       if (!fact.supersedes?.fact_id || ids.has(fact.supersedes.fact_id)) return fact;
       return { ...fact, supersedes: { text: fact.supersedes.text } };
     }),
     parents: metadata.parents.map((parent) => ({
       ...parent,
+      ...(parent.canonical_time ? { canonical_time: { ...parent.canonical_time } } : {}),
       evidence_refs: parent.evidence_refs.filter((ref) => allowed.has(ref)),
       fact_ids: parent.fact_ids.filter((id) => ids.has(id))
     })).filter((parent) => parent.fact_ids.length > 0)

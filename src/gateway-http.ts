@@ -151,7 +151,7 @@ export async function serveHttp(
 
   const runtimeFor = (accountId: string, source = runtimeOptions.source): LitsanRuntime => {
     const sourceKey = source
-      ? [source.platform, source.transport, source.principalId ?? "", source.connectionId ?? "", source.authenticatedAccount ?? ""].join("|")
+      ? [source.platform, source.transport, source.principalId ?? "", source.connectionId ?? "", source.authenticatedAccount ?? "", source.clientAgent ?? ""].join("|")
       : "default";
     const runtimeKey = `${accountId}|${sourceKey}`;
     let runtime = runtimes.get(runtimeKey);
@@ -164,7 +164,7 @@ export async function serveHttp(
 
   const handlerFor = (accountId: string, source = runtimeOptions.source) => {
     const sourceKey = source
-      ? [source.platform, source.transport, source.principalId ?? "", source.connectionId ?? "", source.authenticatedAccount ?? ""].join("|")
+      ? [source.platform, source.transport, source.principalId ?? "", source.connectionId ?? "", source.authenticatedAccount ?? "", source.clientAgent ?? ""].join("|")
       : "default";
     const handlerKey = `${accountId}|${sourceKey}`;
     let handler = handlers.get(handlerKey);
@@ -177,6 +177,8 @@ export async function serveHttp(
     return handler;
   };
 
+  // Only the leading product token, so remote clients sharing one Access identity can be told apart.
+  const clientAgent = (request: IncomingMessage) => singleHeader(request.headers["user-agent"])?.match(/^[A-Za-z][A-Za-z0-9._-]{0,39}/)?.[0]?.toLowerCase();
   const toolIdentity = async (request: IncomingMessage, response: ServerResponse, transport: "mcp" | "http-tools"):
     Promise<{ accountId: string; source: SourceContext | undefined } | undefined> => {
     const reject = (status: number, code: string, message: string) => {
@@ -204,7 +206,8 @@ export async function serveHttp(
         transport,
         principalId: identity.sub ? `cloudflare:${identity.sub}` : `cloudflare-email:${identity.email}`,
         connectionId: transport === "http-tools" ? "cloudflare-access" : "cloudflare-managed-oauth",
-        authenticatedAccount: identity.email
+        authenticatedAccount: identity.email,
+        ...(clientAgent(request) ? { clientAgent: clientAgent(request) } : {})
       } };
     } catch (error) {
       console.error(`[litsan] HTTP identity error ${response.getHeader("x-memhub-request-id")}:`, error);

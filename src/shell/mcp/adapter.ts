@@ -21,10 +21,10 @@ export function registerCatalog(server: McpServer, tools: ToolDefinition[], cont
     server.registerTool(def.name, {
       description: def.description,
       inputSchema
-    }, async args => toMcpResult(await def.run(args), context));
+    }, async args => toMcpResult(await def.run(args, { clientInfo: server.server?.getClientVersion?.() }), context));
   }
   // Test doubles expose only registerTool; real McpServer instances always carry `.server`.
-  if (first && server.server) server.server.setRequestHandler("tools/call", async request => {
+  if (first && server.server) server.server.setRequestHandler("tools/call", async (request, ctx) => {
     const name = canonicalToolName(request.params.name);
     const entry = catalog.get(name);
     if (!entry) throw new ProtocolError(ProtocolErrorCode.InvalidParams, `Tool ${request.params.name} not found`);
@@ -32,7 +32,7 @@ export function registerCatalog(server: McpServer, tools: ToolDefinition[], cont
       const parsed = await entry.inputSchema["~standard"].validate(request.params.arguments ?? {});
       if (parsed.issues) throw new TypeError(`Input validation error: Invalid arguments for tool ${name}: ${parsed.issues.map(issue => issue.message).join(", ")}`);
       logToolAlias(entry.context.stateRoot, request.params.name, name);
-      return server.server.projectCallToolResult(toMcpResult(await entry.def.run(parsed.value), entry.context), undefined);
+      return server.server.projectCallToolResult(toMcpResult(await entry.def.run(parsed.value, { clientInfo: server.server.getClientVersion?.(), sessionId: (ctx as { sessionId?: string } | undefined)?.sessionId }), entry.context), undefined);
     } catch (error) {
       return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true };
     }

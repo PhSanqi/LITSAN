@@ -99,7 +99,7 @@ export function optionalBoolean(value: unknown): boolean | undefined {
 }
 
 export const CLIENT_PROFILE_SCHEMA = { type: "object", additionalProperties: false, properties: {
-  execution: { type: "string", enum: ["inline", "delegate", "background"] }, max_card_tokens: { type: "integer", minimum: 500, maximum: 8000 },
+  execution: { type: "string", enum: ["inline", "delegate", "background"], description: "delegate on litsan_turn = cards go to an isolated subagent; remote clients get cards only then." }, max_card_tokens: { type: "integer", minimum: 500, maximum: 8000 },
   cards_per_turn: { type: "integer", minimum: 0, maximum: 5, description: "Legacy client preference; automatic queue-driven counts are server-controlled." }, model: { type: "string", maxLength: 80 },
   availability: { type: "string", enum: ["busy", "available", "unknown"], description: "Deprecated compatibility field; ignored by queue-driven automatic allocation." },
   available_tokens: { type: "integer", minimum: 0, maximum: 24000, description: "Deprecated compatibility field; ignored by queue-driven automatic allocation." }
@@ -127,8 +127,10 @@ export interface ToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  run(args: Record<string, unknown>): Promise<ToolOutput>;
+  run(args: Record<string, unknown>, meta?: ToolCallMeta): Promise<ToolOutput>;
 }
+/** Per-call transport facts; clientInfo is the MCP initialize client name/version, recorded as telemetry only. */
+export interface ToolCallMeta { clientInfo?: { name?: string; version?: string }; sessionId?: string }
 export interface CatalogContext { stateRoot: string }
 export function jsonResult(value: unknown, pretty?: boolean): ToolOutput { return { kind: "json", value, ...(pretty === undefined ? {} : { pretty }) }; }
 export function inlineJsonResult(value: unknown, pretty?: boolean): ToolOutput { return { kind: "inline", value, ...(pretty === undefined ? {} : { pretty }) }; }

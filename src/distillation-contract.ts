@@ -1,8 +1,12 @@
 import { createHash } from "node:crypto";
+import { resolve } from "node:path";
 import type { ContextItem } from "./context-capsule.js";
-import { listDistillationJobs, type DistillationJob } from "./distillation-jobs.js";
+import { readDistillationJobsSnapshot, type DistillationJob, type JobView } from "./distillation-jobs.js";
 import { validateGlobalStateContent } from "./global-state.js";
 import { extractDistilledFactMetadata, factMetadataSummary, factProjectStorageIds, filterFactMetadataEvidence, verifiedFactEvidenceRefs, type FactProjectReader } from "./fact-metadata.js";
+
+const MAX_STRUCTURED_FACTS_SUMMARY_CACHE = 256;
+const structuredFactsSummaryCache = new Map<string, Record<string, unknown> | undefined>();
 
 // This is the pure text sanitizer called by Core's sanitizeMemoryAddRequest.
 const { sanitizeMemmyProtocolText } = await import(new URL(
@@ -114,16 +118,26 @@ export function distillationContract() {
   };
 }
 
-export function exactDistillationRevisionForMemory(
-  jobs: DistillationJob[], memory: { id: string; memoryLayer: string; body: string }
-): DistillationJob {
+export function exactDistillationRevisionForMemory<T extends JobView>(
+  jobs: readonly T[], memory: { id: string; memoryLayer: string; body: string }
+): T {
   const hash = (body: string) => createHash("sha256").update(body).digest("hex");
-  const source = jobs.filter((job) => job.status === "completed" && !job.result_retirement &&
-    job.result_id === memory.id && job.result_kind === memory.memoryLayer.toLowerCase() &&
-    job.target === job.result_kind && job.result_content &&
-    hash(distillationRevisionBody(job)) === hash(memory.body))
+  const bodyHash = hash(memory.body);
+  const targetKind = memory.memoryLayer.toLowerCase();
+  // Filter on hot metadata and sort newest-first before reading lazy cold bodies.
+  const candidates = jobs.filter((job) => job.status === "completed" && !job.result_retirement &&
+    job.result_id === memory.id && job.result_kind === targetKind && job.target === targetKind &&
+    (!job.result_core_content_hash || job.result_core_content_hash === bodyHash))
     .sort((a, b) => (b.result_committed_at ?? b.completed_at ?? b.updated_at).localeCompare(
-      a.result_committed_at ?? a.completed_at ?? a.updated_at))[0];
+      a.result_committed_at ?? a.completed_at ?? a.updated_at));
+  const source = candidates.find((job) => {
+    if (!job.result_content) return false;
+    try {
+      return hash(distillationRevisionBody(job)) === bodyHash;
+    } catch {
+      return false;
+    }
+  });
   if (!source) throw new Error(`exact evidenceRef unavailable: revision/content hash does not match Memory ${memory.id}`);
   return source;
 }
@@ -133,12 +147,16 @@ export async function attachExactDistillationEvidenceRefs(input: {
   projects?: FactProjectReader;
   readMemory: (id: string) => Promise<unknown>;
 }): Promise<void> {
-  const jobs = await listDistillationJobs(input.stateRoot, input.accountId);
-  for (const item of input.items) {
+  const jobs = await readDistillationJobsSnapshot(input.stateRoot, input.accountId);
+  const activeResultIds = new Set(
+    jobs.filter((job) => job.result_kind !== "branch_draft" && Boolean(job.result_id)).map((job) => job.result_id!)
+  );
+  const resolvedRoot = resolve(input.stateRoot);
+  await Promise.all(input.items.map(async (item) => {
     const layer = item.provenance?.memoryLayer;
-    if (!["L2", "L3", "L4"].includes(String(layer))) continue;
+    if (!["L2", "L3", "L4"].includes(String(layer))) return;
     delete item.evidenceRef;
-    if (!jobs.some((job) => job.result_kind !== "branch_draft" && job.result_id === item.id)) continue;
+    if (!activeResultIds.has(item.id)) return;
     try {
       const payload = await input.readMemory(item.id) as Record<string, unknown>;
       const memory = (payload.item ?? payload) as Record<string, unknown>;
@@ -147,23 +165,36 @@ export async function attachExactDistillationEvidenceRefs(input: {
       }
       const source = exactDistillationRevisionForMemory(jobs, { id: item.id, memoryLayer: String(layer), body: memory.body });
       item.evidenceRef = `${String(layer).toLowerCase()}:${item.id}:${source.job_id}`;
-      const projectStorageIds = source.target === "l2"
-        ? await factProjectStorageIds(input.projects, input.accountId, source.project_id)
-        : [];
-      const structuredFacts = filterFactMetadataEvidence(
-        source.result_fact_metadata ?? extractDistilledFactMetadata(
-          source.target, source.result_content ?? "", source.target === "l3" ? source.evidence_refs : []
-        ),
-        verifiedFactEvidenceRefs({ kind: source.target, accountId: input.accountId, projectId: source.project_id,
-          projectStorageIds, evidence: source.evidence, jobs, asOf: source.result_committed_at ?? source.completed_at ?? source.updated_at })
-      );
+      const summaryKey = `${resolvedRoot}\u0000${input.accountId}\u0000${source.result_id}\u0000${source.job_id}`;
+      let summary: Record<string, unknown> | undefined;
+      if (structuredFactsSummaryCache.has(summaryKey)) {
+        summary = structuredFactsSummaryCache.get(summaryKey);
+      } else {
+        const projectStorageIds = source.target === "l2"
+          ? await factProjectStorageIds(input.projects, input.accountId, source.project_id)
+          : [];
+        const structuredFacts = filterFactMetadataEvidence(
+          source.result_fact_metadata ?? extractDistilledFactMetadata(
+            source.target, source.result_content ?? "", source.target === "l3" ? source.evidence_refs : []
+          ),
+          verifiedFactEvidenceRefs({ kind: source.target, accountId: input.accountId, projectId: source.project_id,
+            projectStorageIds, evidence: source.evidence, jobs, asOf: source.result_committed_at ?? source.completed_at ?? source.updated_at })
+        );
+        summary = factMetadataSummary(structuredFacts);
+        structuredFactsSummaryCache.set(summaryKey, summary);
+        while (structuredFactsSummaryCache.size > MAX_STRUCTURED_FACTS_SUMMARY_CACHE) {
+          const oldest = structuredFactsSummaryCache.keys().next().value as string | undefined;
+          if (!oldest) break;
+          structuredFactsSummaryCache.delete(oldest);
+        }
+      }
       item.provenance = {
         ...(item.provenance ?? {}),
-        ...(structuredFacts ? { structuredFacts: factMetadataSummary(structuredFacts) } : {})
+        ...(summary ? { structuredFacts: summary } : {})
       };
       if (item.provenance) delete item.provenance.exactEvidenceError;
     } catch (error) {
       item.provenance = { ...item.provenance, exactEvidenceError: error instanceof Error ? error.message : String(error) };
     }
-  }
+  }));
 }

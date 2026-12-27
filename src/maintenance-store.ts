@@ -1,3 +1,4 @@
+import { timed } from "./card-timing.js";
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { appendFile, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
@@ -39,7 +40,7 @@ async function readStore(root: string): Promise<StoredMaintenance> {
   } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, cards: [], sets: [] }; throw error; }
 }
 export async function readMaintenanceStore(root: string, accountId: string): Promise<MaintenanceStore> {
-  const store = await readStore(root);
+  const store = await timed("cards_read", () => readStore(root));
   return { version: 1, cards: store.cards.filter(c => c.account_id === accountId), sets: store.sets.filter(s => s.account_id === accountId), generation: store.generation?.[accountId] ?? {}, generation_jobs: store.generation_jobs?.[accountId] ?? {}, artifacts: store.artifacts?.[accountId] ?? {} };
 }
 /** One lock covers generation, leases, merging and map read/modify/write. */
@@ -49,7 +50,7 @@ export async function withMaintenanceStore<T>(root: string, accountId: string, n
   const active = activeStore.getStore();
   if (active?.active && active.path === path && active.accountId === accountId) return run(...active.args);
   return withFileMutationLock(path, async () => {
-    const all = await readStore(root);
+    const all = await timed("cards_read", () => readStore(root));
     const own: MaintenanceStore = { version: 1, cards: all.cards.filter(c => c.account_id === accountId), sets: all.sets.filter(s => s.account_id === accountId), generation: all.generation?.[accountId] ?? {}, generation_jobs: all.generation_jobs?.[accountId] ?? {}, artifacts: all.artifacts?.[accountId] ?? {} };
     const logs: MaintenanceLogEntry[] = [];
     let saved = JSON.stringify(own);
@@ -68,7 +69,7 @@ export async function withMaintenanceStore<T>(root: string, accountId: string, n
         ...(all.artifacts || Object.keys(own.artifacts ?? {}).length ? { artifacts: { ...all.artifacts, [accountId]: own.artifacts ?? {} } } : {}) };
       const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
       await mkdir(dir, { recursive: true, mode: 0o700 });
-      await writeFile(tmp, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+      await timed("cards_write", () => writeFile(tmp, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 }));
       await rename(tmp, path);
       maintenanceStoreHooks?.write?.(path);
       dirtyStores.delete(own); saved = JSON.stringify(own);
@@ -141,7 +142,8 @@ async function readOfferStates(root: string): Promise<Record<string, Maintenance
 }
 function dailyOfferState(state: MaintenanceOfferState | undefined, now: number): MaintenanceOfferState {
   const day = new Date(now).toISOString().slice(0, 10);
-  return state?.day === day ? state : { day, cards_offered: 0, est_tokens_offered: 0, by_continuity: state?.by_continuity ?? {}, ...(state?.last_dispatches ? { last_dispatches: state.last_dispatches } : {}) };
+  return state?.day === day ? state : { day, cards_offered: 0, est_tokens_offered: 0, by_continuity: state?.by_continuity ?? {}, ...(state?.last_dispatches ? { last_dispatches: state.last_dispatches } : {}), ...(state?.opportunities ? { opportunities: state.opportunities } : {}),
+    ...(state?.client_probes ? { client_probes: state.client_probes } : {}) };
 }
 export async function readMaintenanceOfferState(root: string, accountId: string, now: number): Promise<MaintenanceOfferState> {
   const all = await readOfferStates(root);
@@ -164,7 +166,7 @@ export async function withMaintenanceOfferState<T>(root: string, accountId: stri
 
 export interface MaintenanceCallTiming {
   ts: string; account: string; action: string; outcome: "ok" | "rejected" | "error";
-  duration_ms: number; card_id?: string; inline_turn_event?: string; code?: string; set_status?: string;
+  stages_ms?: Record<string, number>; duration_ms: number; card_id?: string; inline_turn_event?: string; code?: string; set_status?: string;
 }
 export async function appendMaintenanceCallTiming(root: string, entry: MaintenanceCallTiming): Promise<void> {
   const dir = join(folder(root), "timing");

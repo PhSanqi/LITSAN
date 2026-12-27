@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import type { ContextItem } from "./context-capsule.js";
 import { listExplicitGlobalCaptureEvents, listFreshCaptureEvidence } from "./capture.js";
 import { captureCoreRawTurnId, captureTurnId } from "./capture-ingest.js";
-import { latestCompletedL3ByProject, listDistillationJobs, type DistillationJob } from "./distillation-jobs.js";
+import { latestCompletedL3ByProject, readDistillationJobsSnapshot, type JobView } from "./distillation-jobs.js";
 import type { LocalMemoryRestClient, RecallHit, RuntimeNamespace } from "./local-memory-client.js";
 import { latestCanonicalL2 } from "./core/lifecycle/l2-restructure.js";
 import { selectLitsanCoreHits } from "./litsan-core.js";
@@ -60,8 +60,14 @@ export interface ContextRecallInput {
 import type { ContextRecallDiagnostics, RetrievalRankingMode } from "./contracts/retrieval.js";
 export type { ContextRecallDiagnostics, RetrievalRankingMode } from "./contracts/retrieval.js";
 
+import { env } from "./brand.mjs";
+import { isAutomationNoiseText } from "./core/lifecycle/distillation-eligibility.js";
 export const FRESH_L1_MAX = 4;
 const FRESH_L1_CHARS = 600;
+function effectiveFreshL1Max(): number {
+  const raw = Number(env("FRESH_L1_MAX"));
+  return Number.isInteger(raw) && raw >= 1 && raw <= 30 ? raw : FRESH_L1_MAX;
+}
 
 export class MemoryRestContextSource implements ContextMemorySource {
   constructor(
@@ -106,8 +112,16 @@ export class MemoryRestContextSource implements ContextMemorySource {
       return response;
     };
     const globalResponse = await search(null, { layers: ["L4"], limit: candidateLimit });
+    let retiredGlobalIds: Set<string> | undefined;
+    if (this.stateRoot) {
+      const allJobs = await readDistillationJobsSnapshot(this.stateRoot, input.accountId, true);
+      const retired = allJobs
+        .filter((job) => job.target === "l4" && (job.result_retirement === "archived" || job.result_retirement === "deleted") && job.result_id)
+        .map((job) => job.result_id!);
+      if (retired.length > 0) retiredGlobalIds = new Set(retired);
+    }
     const globalHits = hitsFromResponse(globalResponse)
-      .filter((hit) => hit.tags.includes("global"));
+      .filter((hit) => hit.tags.includes("global") && !retiredGlobalIds?.has(hit.id));
     const rankedGlobal = rankLane(globalHits);
     const globalIds = new Set(rankedGlobal.hits.map(({ hit }) => hit.id));
     const globalMemory = rankedGlobal.hits.map((ranked) => contextItemFromRankedHit(ranked, "global", undefined, rankedGlobal.diagnostics));
@@ -126,7 +140,7 @@ export class MemoryRestContextSource implements ContextMemorySource {
     const explicitGlobalIds = new Set<string>();
     let globalStateDiagnostics = emptyGlobalStateDiagnostics(queryTerms, unifiedCore ? "memhub_core" : "memhub_v1");
     if (this.stateRoot) {
-      const jobs = await listDistillationJobs(this.stateRoot, input.accountId);
+      const jobs = await readDistillationJobsSnapshot(this.stateRoot, input.accountId);
       const currentGlobalState = latestCompletedGlobalState(jobs);
       if (currentGlobalState) {
         const matched = matchedQueryTerms(currentGlobalState.result_content ?? "", queryTerms);
@@ -257,12 +271,34 @@ export class MemoryRestContextSource implements ContextMemorySource {
       const freshOptions = {
         ...(projectId !== null ? { projectIds: projectStorageIds } : { continuityId: input.continuityId }),
         ...(Number.isFinite(watermark) ? { afterTimestamp: new Date(watermark).toISOString() } : {}),
-        limit: projectId !== null ? FRESH_L1_MAX : 2
+        limit: projectId !== null ? effectiveFreshL1Max() : 2
       };
       const captures = (branchView
         ? await listFreshBranchEvidence(this.stateRoot, input.accountId, branchView, freshOptions, branchDrops)
         : await listFreshCaptureEvidence(this.stateRoot, input.accountId, freshOptions))
-        .filter((event) => projectId !== null || !explicitGlobalIds.has(event.event_id));
+        .filter((event) => (projectId !== null || !explicitGlobalIds.has(event.event_id)) && !isAutomationNoiseText(event.user_text ?? ""));
+      // When a project already has L2/L3, Core's L1 vector index is normally skipped.
+      // Whenever fresh undistilled captures exist, run one lightweight semantic L1
+      // lookup (strictly after the L2 watermark) so paraphrased / cross-lingual queries
+      // and turns older than FRESH_L1_MAX still get bilingual E5 semantic ranking.
+      const semanticFreshScores = new Map<string, number>();
+      const semanticFreshHits: RecallHit[] = [];
+      if (projectId !== null && captures.length > 0 && projectHits.some((hit) => hit.memoryLayer !== "L1") && !branchView &&
+          env("SEMANTIC_FRESH_L1")?.trim().toLocaleLowerCase() !== "off") {
+        const l1Resp = await search(projectId, { layers: ["L1"], limit: effectiveFreshL1Max() }).catch(() => null);
+        for (const hit of hitsFromResponse(l1Resp)) {
+          if (hit.memoryLayer !== "L1" || !hit.tags.includes(`project:${projectId}`)) continue;
+          if (!Number.isFinite(hit.score) || hit.score < 0.45) continue;
+          if (isAutomationNoiseText(hit.snippet)) continue;
+          if (Number.isFinite(watermark)) {
+            const hitTs = Date.parse(hit.createdAt ?? hit.updatedAt ?? "");
+            if (!Number.isFinite(hitTs) || hitTs <= watermark) continue;
+          }
+          const prev = semanticFreshScores.get(hit.id);
+          if (prev === undefined || hit.score > prev) semanticFreshScores.set(hit.id, hit.score);
+          semanticFreshHits.push(hit);
+        }
+      }
       const freshItems = captures.map((event): ContextItem => {
         const user = event.user_text?.trim() ?? "";
         const assistant = event.assistant_text?.trim() ?? "";
@@ -271,6 +307,15 @@ export class MemoryRestContextSource implements ContextMemorySource {
         const content = `User: ${clipFreshText(user, userLimit)}\nAssistant: ${clipFreshText(assistant, assistantLimit)}`;
         const tokens = new Set(tokenizeRetrievalText(content));
         const matchedTerms = queryTerms.filter((term) => tokens.has(term));
+        const candidateIds = [
+          event.event_id,
+          captureTurnId(input.accountId, event.host, event.event_id),
+          captureCoreRawTurnId(input.accountId, event.host, event.event_id)
+        ];
+        const semanticScore = candidateIds.reduce<number | undefined>((best, id) => {
+          const s = semanticFreshScores.get(id);
+          return s !== undefined && (best === undefined || s > best) ? s : best;
+        }, undefined);
         return {
           id: event.event_id,
           evidenceRef: `l1:${event.event_id}`,
@@ -286,27 +331,62 @@ export class MemoryRestContextSource implements ContextMemorySource {
             freshness: "undistilled",
             continuityId: event.continuity_id,
             captureProjectId: event.project_hint,
-            retrievalV1: { matchedTerms }
+            retrievalV1: {
+              matchedTerms,
+              ...(semanticScore !== undefined ? { semanticScore } : {})
+            }
           }
         };
       });
       if (freshItems.length > 0) {
-        const relevant = (item: ContextItem) => {
-          const matched = (item.provenance!.retrievalV1 as { matchedTerms: string[] }).matchedTerms;
-          return queryTerms.length === 0 || matched.length / queryTerms.length >= 0.1;
-        };
         const freshIds = new Set(captures.flatMap((event) => [
           event.event_id,
           captureTurnId(input.accountId, event.host, event.event_id),
           captureCoreRawTurnId(input.accountId, event.host, event.event_id)
         ]));
+        // Rescue semantically strong undistilled L1 turns beyond the newest FRESH_L1_MAX captures.
+        const rescuedFresh: ContextItem[] = [];
+        for (const hit of semanticFreshHits.sort((a, b) => b.score - a.score)) {
+          if (rescuedFresh.length >= 2) break;
+          if (hit.score < 0.50 || freshIds.has(hit.id)) continue;
+          freshIds.add(hit.id);
+          const content = clipFreshText(hit.title?.trim() ? `${hit.title.trim()}\n${hit.snippet}` : hit.snippet, FRESH_L1_CHARS);
+          const matchedTerms = matchedQueryTerms(content, queryTerms);
+          rescuedFresh.push({
+            id: hit.id,
+            content,
+            authority: "evidence",
+            scope: "project",
+            source: "memmy-memory",
+            ...(projectId !== null ? { projectId } : {}),
+            createdAt: hit.createdAt ?? hit.updatedAt,
+            updatedAt: hit.updatedAt ?? hit.createdAt,
+            provenance: {
+              memoryLayer: "L1",
+              freshness: "undistilled",
+              retrievalV1: { matchedTerms, semanticScore: hit.score }
+            }
+          });
+        }
+        const allFresh = [...freshItems, ...rescuedFresh];
+        const relevant = (item: ContextItem) => {
+          const rv1 = item.provenance!.retrievalV1 as { matchedTerms: string[]; semanticScore?: number };
+          return (rv1.semanticScore !== undefined && rv1.semanticScore >= 0.45) ||
+            queryTerms.length === 0 ||
+            rv1.matchedTerms.length / queryTerms.length >= 0.1;
+        };
+        const relevantFresh = allFresh.filter(relevant).sort((a, b) => {
+          const sa = (a.provenance?.retrievalV1 as { semanticScore?: number } | undefined)?.semanticScore ?? -1;
+          const sb = (b.provenance?.retrievalV1 as { semanticScore?: number } | undefined)?.semanticScore ?? -1;
+          return sb - sa;
+        });
         const older = projectMemory.filter((item) => item.provenance?.memoryLayer !== "L1" || !freshIds.has(item.id));
         const replacedCount = projectMemory.length - older.length;
         projectMemory = [
           ...older.filter((item) => item.provenance?.memoryLayer === "L3"),
-          ...freshItems.filter(relevant),
+          ...relevantFresh,
           ...older.filter((item) => item.provenance?.memoryLayer !== "L3"),
-          ...freshItems.filter((item) => !relevant(item))
+          ...allFresh.filter((item) => !relevant(item))
         ].slice(0, finalLimit);
         const finalProjectIds = new Set(projectMemory.map((item) => item.id));
         rankedProject.diagnostics.decisions = rankedProject.diagnostics.decisions.map((decision) =>
@@ -314,13 +394,13 @@ export class MemoryRestContextSource implements ContextMemorySource {
             ? { ...decision, result: "dropped", reason: "fresh_l1_merge_limit" }
             : decision
         );
-        const freshDecisions: RetrievalCandidateDecision[] = freshItems.map((item) => {
+        const freshDecisions: RetrievalCandidateDecision[] = allFresh.map((item) => {
           const matchedTerms = ((item.provenance?.retrievalV1 as { matchedTerms?: string[] } | undefined)?.matchedTerms ?? []).slice(0, 16);
           const keptRank = projectMemory.findIndex((candidate) => candidate.id === item.id);
           return {
             id: item.id,
             memoryLayer: "L1",
-            source: "memhub-capture",
+            source: item.source,
             ...(keptRank >= 0 ? { rank: keptRank + 1 } : {}),
             matchedTerms,
             result: keptRank >= 0 ? "kept" : "dropped",
@@ -328,8 +408,8 @@ export class MemoryRestContextSource implements ContextMemorySource {
           };
         });
         rankedProject.diagnostics.decisions.push(...freshDecisions);
-        rankedProject.diagnostics.candidateCount += freshItems.length;
-        rankedProject.diagnostics.dedupedCount += freshItems.length - replacedCount;
+        rankedProject.diagnostics.candidateCount += allFresh.length;
+        rankedProject.diagnostics.dedupedCount += allFresh.length - replacedCount;
         rankedProject.diagnostics.emittedCount = projectMemory.length;
       }
     }
@@ -639,15 +719,15 @@ async function canonicalRevisionFallbackHits(
   accountId: string,
   projectId: string
 ): Promise<RecallHit[]> {
-  const jobs = await listDistillationJobs(stateRoot, accountId);
+  const jobs = await readDistillationJobsSnapshot(stateRoot, accountId);
   const l3 = latestCompletedL3ByProject(jobs).find((job) => job.project_id === projectId);
   const l2 = latestCanonicalL2(jobs, projectId);
   return [l3, l2]
-    .filter((job): job is DistillationJob => Boolean(job))
+    .filter((job): job is JobView => Boolean(job))
     .map((job) => canonicalRevisionFallbackHit(job));
 }
 
-function canonicalRevisionFallbackHit(job: DistillationJob): RecallHit {
+function canonicalRevisionFallbackHit(job: JobView): RecallHit {
   const layer = job.target.toUpperCase();
   if (layer !== "L2" && layer !== "L3") {
     throw new Error(`canonical revision fallback only supports L2/L3, got ${job.target}`);

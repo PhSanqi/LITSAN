@@ -1,0 +1,12 @@
+[Unit]
+Description=LITSAN background maintenance card worker timer
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=30min
+RandomizedDelaySec=2min
+Unit=litsan-card-worker.service
+Persistent=true
+
+[Install]
+WantedBy=timers.target

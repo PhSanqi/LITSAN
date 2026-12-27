@@ -48,11 +48,71 @@ export class MemoryFtsSearchError extends Error {
         this.name = "MemoryFtsSearchError";
     }
 }
-const LOG_TABLE_RETENTION_LIMIT = 10_000;
+const LOG_TABLE_RETENTION_LIMIT = 2_000;
+const LOG_TABLE_RETENTION_LIMITS = {
+    api_logs: 2_000,
+    memory_change_log: 1_500,
+    audit_logs: 2_000,
+    recall_events: 2_000
+};
+const EVOLUTION_JOBS_RETENTION_LIMIT = 2_000;
+const EMBEDDING_RETRY_RETENTION_LIMIT = 500;
+const IDEMPOTENCY_KEYS_RETENTION_LIMIT = 2_000;
+const CHANGE_LOG_MAX_TEXT_CHARS = 4_096;
+const API_LOG_MAX_JSON_CHARS = 4_096;
+function compactApiLogJson(raw) {
+    if (typeof raw !== "string" || raw.length <= API_LOG_MAX_JSON_CHARS)
+        return raw;
+    return JSON.stringify({
+        _truncated: true,
+        originalLength: raw.length,
+        preview: `${raw.slice(0, API_LOG_MAX_JSON_CHARS)}…`
+    });
+}
+function clipChangeLogText(value) {
+    if (typeof value === "string" && value.length > CHANGE_LOG_MAX_TEXT_CHARS) {
+        return `${value.slice(0, CHANGE_LOG_MAX_TEXT_CHARS)}… [truncated for change_log]`;
+    }
+    return value;
+}
+function compactChangeLogSnapshot(snapshot) {
+    if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot))
+        return snapshot;
+    let next = snapshot;
+    const ensureCopy = () => {
+        if (next === snapshot)
+            next = { ...snapshot };
+        return next;
+    };
+    if (typeof snapshot.memoryValue === "string" && snapshot.memoryValue.length > CHANGE_LOG_MAX_TEXT_CHARS) {
+        const copy = ensureCopy();
+        copy.memoryValue = clipChangeLogText(snapshot.memoryValue);
+        copy.memoryValueLength = snapshot.memoryValue.length;
+    }
+    if (typeof snapshot.sourceText === "string" && snapshot.sourceText.length > CHANGE_LOG_MAX_TEXT_CHARS) {
+        const copy = ensureCopy();
+        copy.sourceText = clipChangeLogText(snapshot.sourceText);
+        copy.sourceTextLength = snapshot.sourceText.length;
+    }
+    if (snapshot.payload && typeof snapshot.payload === "object" && !Array.isArray(snapshot.payload)) {
+        const payload = snapshot.payload;
+        if ((typeof payload.sourceText === "string" && payload.sourceText.length > CHANGE_LOG_MAX_TEXT_CHARS) ||
+            (typeof payload.memoryValue === "string" && payload.memoryValue.length > CHANGE_LOG_MAX_TEXT_CHARS)) {
+            const copy = ensureCopy();
+            copy.payload = {
+                ...payload,
+                ...(typeof payload.sourceText === "string" ? { sourceText: clipChangeLogText(payload.sourceText) } : {}),
+                ...(typeof payload.memoryValue === "string" ? { memoryValue: clipChangeLogText(payload.memoryValue) } : {})
+            };
+        }
+    }
+    return next;
+}
 const LOG_TABLE_RETENTION_ORDER = {
     api_logs: "called_at DESC, id DESC",
     memory_change_log: "seq DESC",
-    audit_logs: "created_at DESC, id DESC"
+    audit_logs: "created_at DESC, id DESC",
+    recall_events: "created_at DESC, id DESC"
 };
 export class MemoryRepository {
     db;
@@ -562,6 +622,9 @@ export class MemoryRepository {
             status: filter.status ?? ["activated", "resolving"]
         });
         const anyTag = buildAnyTagWhere(options.anyOfTags);
+        const embeddingModel = typeof options.embeddingModel === "string" && options.embeddingModel.trim()
+            ? options.embeddingModel.trim()
+            : undefined;
         const candidateWindow = VECTOR_SEARCH_WINDOW;
         const rows = this.db
             .prepare(`SELECT memories.id AS id,
@@ -571,10 +634,11 @@ export class MemoryRepository {
          JOIN memories ON memories.id = memory_vector_entries.memory_id
          WHERE ${built.where}
            AND memory_vector_entries.vector_field = ?
+           ${embeddingModel ? "AND (memory_vector_entries.embedding_model = ? OR memory_vector_entries.embedding_model IS NULL)" : ""}
            ${anyTag.where ? `AND ${anyTag.where}` : ""}
          ORDER BY memory_vector_entries.updated_at DESC, memory_vector_entries.id DESC
          LIMIT ?`)
-            .all(...built.params, vectorField, ...anyTag.params, candidateWindow);
+            .all(...built.params, vectorField, ...(embeddingModel ? [embeddingModel] : []), ...anyTag.params, candidateWindow);
         const candidates = rows.map((row) => ({
             id: row.vector_id,
             memoryId: row.id,
@@ -1612,7 +1676,7 @@ export class RuntimeRepository {
         }
     }
     insertRecallEvent(event) {
-        this.db
+        const result = this.db
             .prepare(`INSERT INTO recall_events (
           id, namespace_id, session_id, episode_id, turn_id, user_id, query,
           query_hash, layers_json, candidate_memory_ids_json, injected_memory_ids_json,
@@ -1622,6 +1686,7 @@ export class RuntimeRepository {
           created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
             .run(event.id, event.namespaceId ?? null, event.sessionId ?? null, event.episodeId ?? null, event.turnId ?? null, event.userId, event.query, event.queryHash ?? stableHash(event.query), toJson(event.layers), toJson(event.candidateMemoryIds ?? event.hitMemoryIds), toJson(event.injectedMemoryIds ?? event.hitMemoryIds), toJson(event.hitMemoryIds), toJson(event.dropped ?? []), event.outcome ?? "pending", toJson(event.request), event.queryId ?? event.turnId ?? null, toJson(event.userMemoryCandidateIds ?? []), toJson(event.l1CandidateIds ?? []), toJson(event.mergedSourceTurnIds ?? []), toJson(event.memberMemoryIdsBySourceTurnId ?? {}), event.createdAt);
+        this.scheduleLogTablePruneAfterInsert("recall_events", Number(result.lastInsertRowid ?? 0));
         return event;
     }
     getRecallEvent(id) {
@@ -1671,7 +1736,7 @@ export class RuntimeRepository {
           memory_id, namespace_id, kind, op, entity_id, user_id, change_type,
           version, before_json, after_json, source, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-            .run(change.memoryId, change.namespaceId ?? inferNamespaceId(change), kind, op, change.entityId ?? change.memoryId, change.userId, change.changeType, change.version ?? versionFromChangePayload(change.after), change.before === undefined ? null : toJson(change.before), change.after === undefined ? null : toJson(change.after), change.source, change.createdAt);
+            .run(change.memoryId, change.namespaceId ?? inferNamespaceId(change), kind, op, change.entityId ?? change.memoryId, change.userId, change.changeType, change.version ?? versionFromChangePayload(change.after), change.before === undefined ? null : toJson(compactChangeLogSnapshot(change.before)), change.after === undefined ? null : toJson(compactChangeLogSnapshot(change.after)), change.source, change.createdAt);
         const seq = Number(result.lastInsertRowid);
         this.scheduleLogTablePruneAfterInsert("memory_change_log", seq);
         return seq;
@@ -1731,7 +1796,7 @@ export class RuntimeRepository {
             .run(key, requestHash, toJson(response), createdAt, expiresAt);
         this.db.prepare(`DELETE FROM idempotency_keys WHERE expires_at <= ?`).run(createdAt);
         this.db.prepare(`DELETE FROM idempotency_keys WHERE key IN (
-          SELECT key FROM idempotency_keys ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 10000
+          SELECT key FROM idempotency_keys ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ${IDEMPOTENCY_KEYS_RETENTION_LIMIT}
         )`).run();
     }
     getIdempotency(key) {
@@ -2027,6 +2092,7 @@ export class RuntimeRepository {
              updated_at = ?
          WHERE id = ?`)
             .run(at, id);
+        this.scheduleQueueTablePrune("evolution_jobs");
         return this.getJob(id);
     }
     requeueFailedJobs(limit = 100, at = nowIso(), targetMemoryIds) {
@@ -2353,6 +2419,8 @@ export class RuntimeRepository {
            AND claimed_by = ?
            AND lease_until = ?`)
             .run(input.now, input.now, id, input.workerId, input.leaseUntil);
+        if (result.changes > 0)
+            this.scheduleQueueTablePrune("embedding_retry_queue");
         return result.changes > 0 ? this.getEmbeddingRetry(id) : undefined;
     }
     insertSkillTrial(trial) {
@@ -2597,14 +2665,18 @@ export class RuntimeRepository {
         }
     }
     insertApiLog(input) {
+        const inputJson = compactApiLogJson(input.inputJson);
+        const outputJson = compactApiLogJson(input.outputJson);
         const result = this.db
             .prepare(`INSERT INTO api_logs (
           tool_name, source_agent, input_json, output_json, duration_ms, success, called_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?)`)
-            .run(input.toolName, input.sourceAgent ?? null, input.inputJson, input.outputJson, input.durationMs, input.success ? 1 : 0, input.calledAt);
+            .run(input.toolName, input.sourceAgent ?? null, inputJson, outputJson, input.durationMs, input.success ? 1 : 0, input.calledAt);
         this.scheduleLogTablePruneAfterInsert("api_logs", Number(result.lastInsertRowid));
         return {
             ...input,
+            inputJson,
+            outputJson,
             id: Number(result.lastInsertRowid)
         };
     }
@@ -2738,9 +2810,53 @@ export class RuntimeRepository {
         this.scheduleLogTablePrune("api_logs");
         this.scheduleLogTablePrune("memory_change_log");
         this.scheduleLogTablePrune("audit_logs");
+        this.scheduleLogTablePrune("recall_events");
+        this.scheduleQueueTablePrune("evolution_jobs", true);
+        this.scheduleQueueTablePrune("embedding_retry_queue", true);
+    }
+    scheduleQueueTablePrune(table, force = false) {
+        if (!force) {
+            const count = (this.logInsertCounts.get(table) ?? 249) + 1;
+            this.logInsertCounts.set(table, count % 250);
+            if (count % 250 !== 0)
+                return;
+        }
+        if (this.scheduledLogPrunes.has(table))
+            return;
+        this.scheduledLogPrunes.add(table);
+        setImmediate(() => {
+            this.scheduledLogPrunes.delete(table);
+            try {
+                if (table === "evolution_jobs") {
+                    this.db.prepare(`DELETE FROM evolution_jobs
+                      WHERE status IN ('succeeded', 'dead_letter')
+                        AND id NOT IN (SELECT active_job_id FROM memory_processing_state WHERE active_job_id IS NOT NULL)
+                        AND rowid IN (
+                          SELECT rowid FROM evolution_jobs
+                          WHERE status IN ('succeeded', 'dead_letter')
+                          ORDER BY updated_at DESC, rowid DESC
+                          LIMIT -1 OFFSET ?
+                        )`).run(EVOLUTION_JOBS_RETENTION_LIMIT);
+                }
+                else if (table === "embedding_retry_queue") {
+                    this.db.prepare(`DELETE FROM embedding_retry_queue
+                      WHERE status = 'succeeded'
+                        AND rowid IN (
+                          SELECT rowid FROM embedding_retry_queue
+                          WHERE status = 'succeeded'
+                          ORDER BY updated_at DESC, rowid DESC
+                          LIMIT -1 OFFSET ?
+                        )`).run(EMBEDDING_RETRY_RETENTION_LIMIT);
+                }
+            }
+            catch {
+                // Queue retention is best-effort and must not affect worker paths.
+            }
+        });
     }
     scheduleLogTablePruneAfterInsert(table, insertedRowid) {
-        if (insertedRowid <= LOG_TABLE_RETENTION_LIMIT) {
+        const limit = LOG_TABLE_RETENTION_LIMITS[table] ?? LOG_TABLE_RETENTION_LIMIT;
+        if (insertedRowid <= limit) {
             return;
         }
         const count = (this.logInsertCounts.get(table) ?? 499) + 1;
@@ -2764,10 +2880,11 @@ export class RuntimeRepository {
         });
     }
     pruneLogTable(table) {
-        if (table === "api_logs") {
-            return this.db.prepare(`DELETE FROM api_logs WHERE rowid < (
-                SELECT rowid FROM api_logs ORDER BY rowid DESC LIMIT 1 OFFSET ?
-            )`).run(LOG_TABLE_RETENTION_LIMIT - 1).changes;
+        const limit = LOG_TABLE_RETENTION_LIMITS[table] ?? LOG_TABLE_RETENTION_LIMIT;
+        if (table === "api_logs" || table === "recall_events") {
+            return this.db.prepare(`DELETE FROM ${table} WHERE rowid < (
+                SELECT rowid FROM ${table} ORDER BY rowid DESC LIMIT 1 OFFSET ?
+            )`).run(limit - 1).changes;
         }
         const result = this.db
             .prepare(`DELETE FROM ${table}
@@ -2777,7 +2894,7 @@ export class RuntimeRepository {
            ORDER BY ${LOG_TABLE_RETENTION_ORDER[table]}
            LIMIT -1 OFFSET ?
          )`)
-            .run(LOG_TABLE_RETENTION_LIMIT);
+            .run(limit);
         return result.changes;
     }
     insertArtifact(input) {

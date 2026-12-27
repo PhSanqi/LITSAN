@@ -137,14 +137,16 @@ test("micro cards reject standalone evidence lines outside the event refs", () =
 test("maintenance config defaults, invalid values, clamps and project bounds", () => {
   const defaults = normalizeMaintenanceConfig();
   assert.deepEqual(defaults, { conversation_maintenance: "off", daily_card_cap: 20, daily_est_token_cap: 60000, inline_every_n_turns: 5,
-    delegate_min_interval_s: 60, heavy_turn_chars: 12000, cross_project: false, opted_out_projects: [], offer_style: "delegate_request" });
+    delegate_min_interval_s: 60, heavy_turn_chars: 12000, cross_project: false, opted_out_projects: [], offer_style: "delegate_request",
+    inline_fallback_max_skips: 3, client_no_submit_min_unsubmitted: 3, client_no_submit_window_days: 7, client_probe_interval_h: 24 });
   for (const offer_style of ["optional", "delegate_request"]) assert.equal(normalizeMaintenanceConfig({ offer_style }).offer_style, offer_style);
   for (const offer_style of [null, "invalid", 1]) assert.equal(normalizeMaintenanceConfig({ offer_style }).offer_style, "delegate_request");
   for (const raw of [null, false, "quiet", [], { conversation_maintenance: "bad", daily_card_cap: "30", daily_est_token_cap: NaN, inline_every_n_turns: Infinity, cross_project: "true" }]) {
     assert.deepEqual(normalizeMaintenanceConfig(raw), defaults);
   }
   for (const [key, min, max] of [["daily_card_cap", 1, 500], ["daily_est_token_cap", 1000, 2000000], ["inline_every_n_turns", 1, 50],
-    ["delegate_min_interval_s", 0, 3600], ["heavy_turn_chars", 1000, 200000]]) {
+    ["delegate_min_interval_s", 0, 3600], ["heavy_turn_chars", 1000, 200000], ["inline_fallback_max_skips", 1, 8],
+    ["client_no_submit_min_unsubmitted", 1, 100], ["client_no_submit_window_days", 1, 60], ["client_probe_interval_h", 1, 720]]) {
     assert.equal(normalizeMaintenanceConfig({ [key]: -100 })[key], min);
     assert.equal(normalizeMaintenanceConfig({ [key]: 1e10 })[key], max);
     assert.equal(normalizeMaintenanceConfig({ [key]: min + 0.8 })[key], min);
@@ -363,12 +365,47 @@ import { inlineDispatchBudget } from '../dist/core/maintenance/dispatch.js';
 test('queue-driven allowance ignores AI availability and guarantees first card before extra-card caps', () => {
   const base = { pending: 10, oldestHours: 0, usedCards: 0, usedTokens: 0, dailyCardsLeft: 20, dailyTokensLeft: 60000, elapsedMs: 0, stopped: false };
   for (const profile of [undefined, { availability: 'busy', cards_per_turn: 0, available_tokens: 0 }]) {
-    assert.equal(inlineDispatchBudget({ ...base, profile }).limit, 3);
-    assert.equal(inlineDispatchBudget({ ...base, profile, pending: 3 }).limit, 2);
-    assert.equal(inlineDispatchBudget({ ...base, profile, pending: 1 }).limit, 1);
+    assert.equal(inlineDispatchBudget({ ...base, profile }).limit, 6);
+    assert.equal(inlineDispatchBudget({ ...base, profile, pending: 3 }).limit, 3);
+    assert.equal(inlineDispatchBudget({ ...base, profile, pending: 1 }).limit, 2);
     assert.equal(inlineDispatchBudget({ ...base, profile, dailyCardsLeft: 0, dailyTokensLeft: 0 }).reason, 'ready');
   }
-  assert.equal(inlineDispatchBudget({ ...base, pending: 1, oldestHours: 24 }).limit, 2);
-  for (const [overrides, reason] of [[{ stopped: true },'backoff'],[{ elapsedMs: 90000 },'time_budget'],[{ usedCards: 3 },'turn_cap'],[{ dailyCardsLeft: 0 },'daily_cap'],[{ usedTokens: 5700 },'token_budget']])
+  assert.equal(inlineDispatchBudget({ ...base, pending: 1, oldestHours: 24 }).limit, 3);
+  for (const [overrides, reason] of [[{ stopped: true },'backoff'],[{ elapsedMs: 240000 },'time_budget'],[{ usedCards: 6 },'turn_cap'],[{ dailyCardsLeft: 0 },'daily_cap'],[{ usedTokens: 19700 },'token_budget']])
     assert.equal(inlineDispatchBudget({ ...base, usedCards: 1, ...overrides }).reason, reason);
+});
+
+
+test("throughput budgets keep review allowance stable, ignore AI busy, and expire completed grants", async () => {
+  const { inlineDispatchBudget, inlineMaintenanceTurnEligible } = await import("../dist/core/maintenance/dispatch.js");
+  const input = { pending: 20, oldestHours: 48, usedCards: 0, usedTokens: 0, dailyCardsLeft: 20, dailyTokensLeft: 60000, elapsedMs: 0, stopped: false };
+  const first = inlineDispatchBudget(input); assert.equal(first.limit, 6); assert.equal(first.maxCardTokens, 5000); assert.equal(first.totalTokens, 20000);
+  const review = inlineDispatchBudget({ ...input, profile: { max_card_tokens: 8000 }, usedCards: 1, usedTokens: 4500, elapsedMs: 100000 });
+  assert.equal(review.reason, "ready"); assert.equal(review.maxCardTokens, 8000); assert.equal(review.totalTokens, first.totalTokens);
+  assert.equal(inlineDispatchBudget({ ...input, usedCards: 1, elapsedMs: 240000 }).reason, "time_budget");
+  assert.equal(inlineDispatchBudget({ ...input, profile: { max_card_tokens: 2000 } }).maxCardTokens, 2000);
+  assert.equal(inlineDispatchBudget({ ...input, dailyCardsLeft: 0, dailyTokensLeft: 0, profile: { availability: "busy", available_tokens: 0, cards_per_turn: 0 } }).reason, "ready");
+  const now = Date.now(), complete = { capture_status: "complete", provenance: { origin: "user", inline_maintenance_until: new Date(now + 1000).toISOString() } };
+  assert.equal(inlineMaintenanceTurnEligible(complete, now), true); assert.equal(inlineMaintenanceTurnEligible(complete, now + 1000), false);
+  assert.equal(inlineMaintenanceTurnEligible({ capture_status: "complete" }, now), false);
+  assert.equal(inlineMaintenanceTurnEligible({ ...complete, provenance: { ...complete.provenance, origin: "automation" } }, now), false);
+});
+
+test("remote clients get a pushed-card breaker key only with the delegate opt-in, and only pushed leases count", async () => {
+  const { autoPushClientKey, remoteMaintenancePlatform, cardDelegateOptIn, clientNoSubmit } = await import("../dist/maintenance-control.js");
+  const remote = { platform: "remote-mcp", clientAgent: "probe-ua" };
+  assert.equal(remoteMaintenancePlatform("remote-mcp"), true); assert.equal(remoteMaintenancePlatform("remote-cli"), true);
+  assert.equal(remoteMaintenancePlatform("local-cli"), false); assert.equal(remoteMaintenancePlatform(undefined), false);
+  assert.equal(cardDelegateOptIn({ execution: "delegate" }), true); assert.equal(cardDelegateOptIn({ execution: "inline" }), false); assert.equal(cardDelegateOptIn(undefined), false);
+  assert.equal(autoPushClientKey(remote, undefined), undefined);
+  assert.equal(autoPushClientKey(remote, { execution: "delegate" }), "remote-mcp:probe-ua|delegate");
+  assert.equal(autoPushClientKey(remote, { execution: "delegate", model: " Haiku " }), "remote-mcp:probe-ua|delegate|haiku");
+  assert.equal(autoPushClientKey({ platform: "local-cli" }, undefined), "local-cli", "local (hooked) turns keep the plain client key");
+  const config = { client_no_submit_min_unsubmitted: 3, client_no_submit_window_days: 7 }, now = Date.parse("2026-11-22T00:00:00Z");
+  const e = (harness, card_id, outcome, client) => ({ ts: new Date(now - 1000).toISOString(), harness, card_id, outcome, ...(client ? { client } : {}) });
+  const key = "remote-mcp:probe-ua|delegate";
+  const pushed = [1, 2, 3].flatMap(i => [e(`memhub-in-turn:${i}`, "c", "leased", key), e(`memhub-in-turn:${i}`, "c", "expired")]);
+  // Same turn owner, different card claimed explicitly (no client tag): its accept does not count.
+  assert.equal(clientNoSubmit([...pushed, e("memhub-in-turn:3", "d", "leased"), e("memhub-in-turn:3", "d", "accepted")], key, config, now).blocked, true);
+  assert.equal(clientNoSubmit([...pushed, e("memhub-in-turn:4", "c", "leased", key), e("memhub-in-turn:4", "c", "accepted")], key, config, now).blocked, false);
 });

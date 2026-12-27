@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { ContextItem } from "./contracts/context.js";
 import type { DistillationEvidenceItem, DistillationJob } from "./contracts/distillation.js";
+import type { MaintenanceReadonly } from "./contracts/maintenance.js";
 import type { StoredCaptureEvent } from "./capture.js";
 
 export const GLOBAL_STATE_LAYER = "GlobalState" as const;
@@ -41,19 +42,21 @@ export function parseGlobalStateEvidenceRef(ref: string): { artifactId: string; 
   return match?.[1] && match?.[2] ? { artifactId: match[1], revisionId: match[2] } : null;
 }
 
-export function latestCompletedGlobalState(jobs: readonly DistillationJob[]): DistillationJob | undefined {
-  return jobs
+export function latestCompletedGlobalState<T extends MaintenanceReadonly<DistillationJob>>(jobs: readonly T[]): T | undefined {
+  const candidates = jobs
     .filter((job) => job.target === "global_state" && job.status === "completed" &&
       job.result_kind === "global_state" && job.scope === "account" && job.project_id === null &&
-      Boolean(job.result_id?.trim() && job.result_content?.trim()) && !job.result_retirement)
-    .sort((left, right) => globalStateTimestamp(right).localeCompare(globalStateTimestamp(left)))[0];
+      Boolean(job.result_id?.trim()) && !job.result_retirement)
+    .sort((left, right) => globalStateTimestamp(right).localeCompare(globalStateTimestamp(left)));
+  // Inspect newest first so ColdLedger v3 only hydrates the active global state.
+  return candidates.find((job) => Boolean(job.result_content?.trim()));
 }
 
 export function globalStateTimestamp(job: Pick<DistillationJob, "result_committed_at" | "completed_at" | "updated_at">): string {
   return job.result_committed_at ?? job.completed_at ?? job.updated_at;
 }
 
-export function globalStateEvidenceItem(job: DistillationJob): DistillationEvidenceItem {
+export function globalStateEvidenceItem(job: MaintenanceReadonly<DistillationJob>): DistillationEvidenceItem {
   return {
     ref: globalStateEvidenceRef(job),
     kind: "artifact",
@@ -72,7 +75,7 @@ export function validateGlobalStateContent(content: string): void {
   }
 }
 
-export function globalStateContextItem(job: DistillationJob, matchedTerms: string[]): ContextItem {
+export function globalStateContextItem(job: MaintenanceReadonly<DistillationJob>, matchedTerms: string[]): ContextItem {
   return {
     id: job.result_id!,
     evidenceRef: globalStateEvidenceRef(job),

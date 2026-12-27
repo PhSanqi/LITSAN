@@ -308,17 +308,37 @@ function exactProjectMentions(query: string, projects: readonly ProjectDescripto
   const matches: string[] = [];
   for (const project of projects) {
     const names = [project.projectId, project.name, ...project.aliases];
-    if (names.some((value) => {
-      const candidate = value.trim().toLocaleLowerCase();
-      if (!candidate) return false;
-      const index = lower.indexOf(candidate);
-      if (index < 0) return false;
-      const before = index === 0 ? "" : lower[index - 1]!;
-      const after = index + candidate.length >= lower.length ? "" : lower[index + candidate.length]!;
-      return !isWordChar(before) && !isWordChar(after);
-    })) matches.push(project.projectId);
+    if (names.some((value) => matchesProjectMention(lower, value))) matches.push(project.projectId);
   }
   return uniqueProjectIds(matches);
+}
+
+function matchesProjectMention(lowerQuery: string, rawCandidate: string): boolean {
+  const candidate = rawCandidate.trim().toLocaleLowerCase();
+  if (!candidate) return false;
+  const startsAscii = isAsciiWordChar(candidate[0]!);
+  const endsAscii = isAsciiWordChar(candidate[candidate.length - 1]!);
+  const hasHan = /\p{Script=Han}/u.test(candidate);
+  // Single CJK char aliases are too noisy inside prose; require >= 2 chars when Han is present.
+  if (hasHan && Array.from(candidate).length < 2) return false;
+  for (let from = 0; from <= lowerQuery.length - candidate.length; ) {
+    const index = lowerQuery.indexOf(candidate, from);
+    if (index < 0) return false;
+    const before = index === 0 ? "" : lowerQuery[index - 1]!;
+    const after = index + candidate.length >= lowerQuery.length ? "" : lowerQuery[index + candidate.length]!;
+    // ASCII names/aliases embedded in Chinese prose (e.g. "最近LITSAN做了什么") are bounded by Han
+    // characters, which are not ASCII word characters; ASCII-inside-ASCII (e.g. "mem" in "memory")
+    // remains blocked.
+    const leftOk = startsAscii ? !isAsciiWordChar(before) : (hasHan || !isWordChar(before));
+    const rightOk = endsAscii ? !isAsciiWordChar(after) : (hasHan || !isWordChar(after));
+    if (leftOk && rightOk) return true;
+    from = index + 1;
+  }
+  return false;
+}
+
+function isAsciiWordChar(value: string): boolean {
+  return value.length > 0 && /[a-z0-9_-]/.test(value);
 }
 
 function isWordChar(value: string): boolean {

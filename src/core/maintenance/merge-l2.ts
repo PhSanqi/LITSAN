@@ -41,6 +41,7 @@ export function resolveChunkEvents(events: ChunkEvent[], baseContent: string | n
       prior.event.body_en += "\n\n" + event.body_en;
       prior.event.body_zh += "\n\n" + event.body_zh;
       prior.event.evidence_refs = [...new Set([...prior.event.evidence_refs, ...event.evidence_refs])];
+      if (event.supersedes && !prior.event.supersedes) prior.event.supersedes = event.supersedes;
       // A later chunk can refer to any event accepted so far, including a continuation.
       if (!roots.has(key)) roots.set(key, prior);
       seen.add(key);
@@ -78,15 +79,16 @@ export function resolveChunkEvents(events: ChunkEvent[], baseContent: string | n
 }
 export function mergeChunkEvents(input: { baseContent: string | null; canonicalTitle: string; provenanceLine?: string; events: ChunkEvent[] }): { content: string; appended: number; dropped_duplicates: number } {
   const resolved = resolveChunkEvents(input.events, input.baseContent);
+  const supersedesLine = (event: L2ChunkEvent) => event.supersedes?.trim() ? `\nSupersedes: ${event.supersedes.trim()}` : "";
   const rendered = resolved.events
-    .map(({ event }) => `## ${event.date}: ${event.title_en} / ${event.title_zh}\n\n${event.body_en}\n\n${event.body_zh}\n\n${input.provenanceLine ? input.provenanceLine + "\n" : ""}Evidence: ${event.evidence_refs.join(", ")}\n`);
+    .map(({ event }) => `## ${event.date}: ${event.title_en} / ${event.title_zh}\n\n${event.body_en}${supersedesLine(event)}\n\n${event.body_zh}\n\n${input.provenanceLine ? input.provenanceLine + "\n" : ""}Evidence: ${event.evidence_refs.join(", ")}\n`);
   let base = input.baseContent === null ? `# ${input.canonicalTitle}` : input.baseContent.trim();
   if (resolved.base_continuations.length) base = base.split(/(?=^##\s)/m).map(section => {
     const heading = datedL2Headings(section)[0];
     const additions = heading ? resolved.base_continuations.filter(row => row.key === normalizeL2EventKey(heading.date + " " + heading.title)) : [];
     if (!additions.length) return section;
     // Keep every original paragraph/ref; add detail within the existing heading without creating a new event.
-    return section.trimEnd() + additions.map(({ event }) => `\n\n${event.body_en}\n\n${event.body_zh}\n\nEvidence: ${event.evidence_refs.join(", ")}`).join("") + "\n\n";
+    return section.trimEnd() + additions.map(({ event }) => `\n\n${event.body_en}${supersedesLine(event)}\n\n${event.body_zh}\n\nEvidence: ${event.evidence_refs.join(", ")}`).join("") + "\n\n";
   }).join("").trimEnd();
   return { content: base + (rendered.length ? "\n\n" + rendered.join("\n") : input.baseContent === null ? "\n\n" : ""), appended: rendered.length, dropped_duplicates: resolved.dropped_duplicates };
 }

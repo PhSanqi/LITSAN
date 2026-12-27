@@ -19,6 +19,7 @@ import { recordRetrievalDecisionTrace } from "../../retrieval-trace.js";
 import type { ContextRouter, ContextRouterDeps } from "../../context-router.js";
 import type { MemoryHydrationDeps } from "../../memory-hydration.js";
 import type { UserId } from "../../contracts/identity.js";
+import { indexContextPayload } from "./context-index.js";
 import { requiredString, optionalString, stringArray, uniqueStrings, knownProjectRecords, optionalInteger, optionalBoolean, type CatalogContext } from "./shared.js";
 
 export interface ContextToolDeps {
@@ -31,12 +32,12 @@ export function contextTools(deps: ContextToolDeps): ToolDefinition[] {
   const { runtime, context: { stateRoot } } = deps;
   tools.push({
     name: toolName("context"),
-    description: "读取相关记忆后，普通用户回合调用 litsan_turn open 和 commit；quiet 模式可在该回合处理一张独立维护卡。conversation_id 不参与项目选择；不猜测项目，project/workspace 冲突时拒绝，透传 evidenceRef；出现 clarification 时询问用户后调用 litsan_turn action=assign。 / For a relevant user turn, follow with litsan_turn open and commit; quiet mode can provide one separate bounded maintenance card.",
+    description: "按需检索记忆：只在先前的决定、约定、历史或原因对当前任务有帮助时调用，不必每轮调用。默认 detail=index 返回紧凑目录（标题、命中事实、evidenceRef），再用 litsan_memory action=load 加载需要的条目；brief/full 返回打包正文。conversation_id 不参与项目选择；不猜测项目，project/workspace 冲突时拒绝；出现 clarification 时询问用户后调用 litsan_turn action=assign。 / On demand: call only when past decisions, conventions or history would help. Default detail=index returns a compact index; load entries with litsan_memory action=load.",
     inputSchema: {
       type: "object",
       properties: {
         query: { type: "string", description: "当前用户请求或需要补充上下文的问题" },
-        detail: { type: "string", enum: ["brief", "full"], description: "输出模式：brief（默认，精简瘦身）或 full（完整模式）" },
+        detail: { type: "string", enum: ["index", "brief", "full"], description: "输出模式：index（默认，紧凑目录）、brief（打包正文）或 full（含诊断）" },
         max_content_bytes: { type: "integer", minimum: 2000, maximum: 512000, description: "总内容字节预算上限，范围 2000-512000" },
         conversation_id: { type: "string", description: "可选 transport provenance；不参与项目选择" },
         continuity_id: { type: "string", description: "Explicit continuity key; user-assigned bindings may select the project" },
@@ -58,6 +59,12 @@ export function contextTools(deps: ContextToolDeps): ToolDefinition[] {
           type: "boolean",
           description: "是否启用跨项目可复用 Skill 召回；默认 true"
         },
+        since_days: {
+          type: "integer",
+          minimum: 1,
+          maximum: 3650,
+          description: "可选时间窗口：仅召回最近 N 天内的时间线事实与近期对话"
+        },
         limit: { type: "integer", minimum: 1, maximum: 50, description: "每类记忆最大召回条数" }
       },
       required: ["query"],
@@ -65,8 +72,14 @@ export function contextTools(deps: ContextToolDeps): ToolDefinition[] {
     },
     run: async (args: Record<string, unknown>) => {
       const query = requiredString(args.query, "query");
-      const detail = args.detail === "full" ? "full" : "brief";
+      const detail = args.detail === "full" ? "full" : args.detail === "brief" ? "brief" : "index";
+      // index runs the brief retrieval and packs the result as a map of entries (see context-index.ts).
+      const packing = detail === "full" ? "full" : "brief";
       const maxContentBytes = optionalInteger(args.max_content_bytes);
+      const sinceDays = optionalInteger(args.since_days);
+      if (sinceDays !== undefined && (sinceDays < 1 || sinceDays > 3650)) {
+        throw new TypeError("since_days must be between 1 and 3650");
+      }
       const projectRecords = await knownProjectRecords(runtime);
       const knownProjects = projectRecords.map((project) => project.projectId);
       const requestedCapabilityProjects = stringArray(args.capability_projects) ?? [];
@@ -91,7 +104,7 @@ export function contextTools(deps: ContextToolDeps): ToolDefinition[] {
           ? (requestedCapabilityProjects.length > 0 ? requestedCapabilityProjects : knownProjects)
           : [],
         limit: optionalInteger(args.limit),
-        detail,
+        detail: packing,
         maxContentBytes
       });
       await attachExactEvidenceRefsToContext(stateRoot, runtime, capsule);
@@ -166,47 +179,89 @@ export function contextTools(deps: ContextToolDeps): ToolDefinition[] {
       // 17-48 is an experimental range for byte-matched controls; unset keeps 8.
       const alwaysRawMax = rawEvidenceMax >= 1 && rawEvidenceMax <= 48 ? rawEvidenceMax : 8;
       const rawEvidenceSemanticLead = Math.max(0, Math.trunc(Number(env("DERIVED_RAW_EVIDENCE_SEMANTIC_LEAD")) || 0));
-      let adaptiveEvidence: Array<{ evidence_ref: string; text: string; score: number; matched_terms: string[] }> = [];
+      // "v2" ranks raw turns by fact-expanded vectors, BM25 and question dates; unset keeps v1.
+      const rawRanker = env("DERIVED_RAW_RANKER")?.trim().toLocaleLowerCase() === "v2" ? "v2" as const : undefined;
+      let adaptiveEvidence: Array<{ evidence_ref: string; text: string; score: number; matched_terms: string[]; timestamp?: string }> = [];
       if (derivedMode) {
-        const baseDerived = await retrieveDerivedRevisionEvidence({
-          stateRoot,
-          accountId: runtime.accountId,
-          query,
-          revisions: exactProjectRevisions,
-          mode: derivedMode,
-          maxFacts: derivedFactsMax
-        });
-        const explicitSeriesQuery = temporalQuery && queryNeedsSeriesExpansion(query);
-        const pointTemporalQuery = temporalQuery && queryNeedsPointTemporalEvidence(query);
-        const relativeTemporalQuery = temporalQuery && queryNeedsRelativeTemporalEvidence(query);
-        const pointTemporalNeedsRaw = pointTemporalQuery &&
-          !baseDerived.facts.slice(0, 4).some((fact) => fact.canonical_time?.precision === "date");
-        const seriesExpansionNeeded = temporalQuery &&
-          (explicitSeriesQuery || baseDerived.evidence_sufficiency.status === "insufficient");
-        const needsRawEvidence = rawEvidenceAlways || seriesExpansionNeeded || pointTemporalNeedsRaw || relativeTemporalQuery ||
-          baseDerived.evidence_sufficiency.status !== "sufficient";
-        const derived = needsRawEvidence
-          ? await retrieveDerivedRevisionEvidence({
-              stateRoot,
-              accountId: runtime.accountId,
-              query,
-              revisions: exactProjectRevisions,
-              mode: derivedMode,
-              maxFacts: derivedFactsMax,
-              includeRawEvidence: true,
-              maxRawEvidence: rawEvidenceAlways ? alwaysRawMax : seriesExpansionNeeded ? 8 : pointTemporalNeedsRaw || relativeTemporalQuery ? 4 : 6,
-              ...(rawEvidenceOrder ? { rawEvidenceOrder, rawEvidenceSemanticLead } : {}),
-              ...(temporalQuery ? { annotateTemporalEvidence: true } : {}),
-              ...(pointTemporalQuery ? { bindEventIdentity: true } : {}),
-              ...((pointTemporalNeedsRaw || relativeTemporalQuery) && baseDerived.evidence_sufficiency.status === "sufficient" && !seriesExpansionNeeded
-                ? { temporalEvidenceOnly: true }
-                : {}),
-              ...(seriesExpansionNeeded ? { expandEventSeries: true, maxSeriesFacts: 6 } : {})
-            })
-          : baseDerived;
+        let derived;
+        let sufficiencyStatus: "sufficient" | "partial" | "insufficient";
+        if (rawEvidenceAlways && !temporalQuery) {
+          // Single pass: evidence_sufficiency is computed before raw evidence inside
+          // retrieveDerivedRevisionEvidence, so we never need to rank facts twice.
+          derived = await retrieveDerivedRevisionEvidence({
+            stateRoot,
+            accountId: runtime.accountId,
+            query,
+            revisions: exactProjectRevisions,
+            mode: derivedMode,
+            maxFacts: derivedFactsMax,
+            includeRawEvidence: true,
+            maxRawEvidence: alwaysRawMax,
+            ...(sinceDays !== undefined ? { sinceDays } : {}),
+            ...(rawEvidenceOrder ? { rawEvidenceOrder, rawEvidenceSemanticLead } : {}),
+            ...(rawRanker ? { rawRanker } : {})
+          });
+          sufficiencyStatus = derived.evidence_sufficiency.status;
+        } else {
+          const baseDerived = await retrieveDerivedRevisionEvidence({
+            stateRoot,
+            accountId: runtime.accountId,
+            query,
+            revisions: exactProjectRevisions,
+            mode: derivedMode,
+            maxFacts: derivedFactsMax,
+            ...(sinceDays !== undefined ? { sinceDays } : {})
+          });
+          sufficiencyStatus = baseDerived.evidence_sufficiency.status;
+          const explicitSeriesQuery = temporalQuery && queryNeedsSeriesExpansion(query);
+          const pointTemporalQuery = temporalQuery && queryNeedsPointTemporalEvidence(query);
+          const relativeTemporalQuery = temporalQuery && queryNeedsRelativeTemporalEvidence(query);
+          const pointTemporalNeedsRaw = pointTemporalQuery &&
+            !baseDerived.facts.slice(0, 4).some((fact) => fact.canonical_time?.precision === "date");
+          const seriesExpansionNeeded = temporalQuery &&
+            (explicitSeriesQuery || baseDerived.evidence_sufficiency.status === "insufficient");
+          const needsRawEvidence = rawEvidenceAlways || seriesExpansionNeeded || pointTemporalNeedsRaw || relativeTemporalQuery ||
+            baseDerived.evidence_sufficiency.status !== "sufficient";
+          derived = needsRawEvidence
+            ? await retrieveDerivedRevisionEvidence({
+                stateRoot,
+                accountId: runtime.accountId,
+                query,
+                revisions: exactProjectRevisions,
+                mode: derivedMode,
+                maxFacts: derivedFactsMax,
+                includeRawEvidence: true,
+                maxRawEvidence: rawEvidenceAlways ? alwaysRawMax : seriesExpansionNeeded ? 8 : pointTemporalNeedsRaw || relativeTemporalQuery ? 4 : 6,
+                ...(sinceDays !== undefined ? { sinceDays } : {}),
+                ...(rawEvidenceOrder ? { rawEvidenceOrder, rawEvidenceSemanticLead } : {}),
+                ...(rawRanker ? { rawRanker } : {}),
+                ...(temporalQuery ? { annotateTemporalEvidence: true } : {}),
+                ...(pointTemporalQuery ? { bindEventIdentity: true } : {}),
+                ...((pointTemporalNeedsRaw || relativeTemporalQuery) && baseDerived.evidence_sufficiency.status === "sufficient" && !seriesExpansionNeeded
+                  ? { temporalEvidenceOnly: true }
+                  : {}),
+                ...(seriesExpansionNeeded ? { expandEventSeries: true, maxSeriesFacts: 6 } : {})
+              })
+            : baseDerived;
+        }
+        const strictFactFilterActive = sinceDays !== undefined || Number(env("DERIVED_FACT_MIN_SCORE")) > 0;
+        const revisionMemoryIds = new Set(exactProjectRevisions.map((revision) => revision.memory_id));
         for (const item of capsule.projectMemory) {
           const hits = derived.facts.filter((fact) => fact.memory_id === item.id);
-          if (hits.length === 0) continue;
+          if (hits.length === 0) {
+            if (strictFactFilterActive && revisionMemoryIds.has(item.id)) {
+              item.provenance = {
+                ...(item.provenance ?? {}),
+                derivedFactRetrieval: {
+                  version: derived.version,
+                  mode: derived.mode,
+                  hits: [],
+                  filtered_empty: true
+                }
+              };
+            }
+            continue;
+          }
           item.provenance = {
             ...(item.provenance ?? {}),
             derivedFactRetrieval: {
@@ -223,6 +278,7 @@ export function contextTools(deps: ContextToolDeps): ToolDefinition[] {
                 ...(hit.series_kind ? { series_kind: hit.series_kind } : {}),
                 ...(hit.series_relation ? { series_relation: hit.series_relation } : {}),
                 ...(hit.series_distance !== undefined ? { series_distance: hit.series_distance } : {}),
+                ...(hit.superseded ? { superseded: true } : {}),
                 ...(hit.temporal_time ? { temporal_time: hit.temporal_time } : {})
               }))
             }
@@ -230,7 +286,7 @@ export function contextTools(deps: ContextToolDeps): ToolDefinition[] {
         }
         let packedRaw = derived.raw_evidence;
         if (rawEvidenceAlways && rawEvidenceBytes > 0) {
-          const budget = rawEvidenceBytesSufficient > 0 && baseDerived.evidence_sufficiency.status === "sufficient"
+          const budget = rawEvidenceBytesSufficient > 0 && sufficiencyStatus === "sufficient"
             ? rawEvidenceBytesSufficient
             : rawEvidenceBytes;
           const semanticLead = rawEvidenceOrder ? rawEvidenceSemanticLead : derived.raw_evidence.length;
@@ -248,7 +304,8 @@ export function contextTools(deps: ContextToolDeps): ToolDefinition[] {
           evidence_ref: hit.evidence_ref,
           text: hit.text,
           score: hit.score,
-          matched_terms: hit.matched_terms
+          matched_terms: hit.matched_terms,
+          ...(hit.timestamp ? { timestamp: hit.timestamp } : {})
         })).sort((left, right) => {
           const leftStructural = left.text.startsWith("[Event family ") ? 1 : 0;
           const rightStructural = right.text.startsWith("[Event family ") ? 1 : 0;
@@ -258,7 +315,7 @@ export function contextTools(deps: ContextToolDeps): ToolDefinition[] {
       const turnKnowledgePlan = await buildTurnKnowledgePlan({
         query,
         capsule,
-        detail,
+        detail: packing,
         dedupe: true,
         ...(adaptiveEvidence.length > 0 ? { adaptiveEvidence } : {}),
         ...(rawEvidenceAlways && alwaysRawMax > 8 ? { maxAdaptiveSupportingEntries: alwaysRawMax + 1 } : {}),
@@ -443,7 +500,9 @@ export function contextTools(deps: ContextToolDeps): ToolDefinition[] {
 
       const waiting = await maintenanceWaiting({ stateRoot, runtime, projectId: capsule.resolvedProjectId });
       if (waiting) responsePayload.maintenance_waiting = waiting;
-      return jsonResult(responsePayload, detail === "full");
+      return detail === "index"
+        ? jsonResult(indexContextPayload(responsePayload, Date.now(), sinceDays !== undefined ? { sinceDays } : {}))
+        : jsonResult(responsePayload, detail === "full");
     }
   });
   return tools;
