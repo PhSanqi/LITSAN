@@ -7,25 +7,26 @@ LITSAN 模型上下文协议（MCP）工具、治理契约与渐进式呈现架�
 
 ## Architecture & Governance / 架构与治理原则
 
-1. **One context call per turn / 任务启动单次读取**
-   - Call `litsan_context` once at turn start with explicit `project` or `workspace_project` evidence.
-   - 任务开始时调用一次 `litsan_context` 并附带显式 `project` 或 `workspace_project` 证据。
+1. **On-demand progressive retrieval / 按需渐进检索（r6 → r15）**
+   - Memory is not preloaded; call `litsan_context` only when prior decisions, conventions, history, or reasons would help the current task.
+   - Default `detail="index"` returns a compact index (titles, matched facts, `fact_ids`, `evidence`, `updated`, `score`, `stale_days`, `superseded`). Pass `since_days` for recent windows, then hydrate selectively via `litsan_memory action=load` (`section` or `fact_id`).
+   - 记忆不预加载；仅当历史决策、约定、故障或原因对当前任务有帮助时，才调用 `litsan_context`（默认 `detail="index"` 返回紧凑目录，可传 `since_days` 收窄时间窗），再通过 `litsan_memory action=load` 按 `section` 或 `fact_id` 局部水合。
 
 2. **Project / Workspace resolution / 项目与工作区解析**
-   - Projects resolve strictly from current explicit evidence or exact aliases.
-   - `conversation_id` and `continuity_id` are optional transport provenance and **never** select projects or branches.
+   - Projects resolve strictly from current explicit evidence, exact aliases, or user-bound `continuity_id` assignments.
+   - `conversation_id` is optional transport provenance and **never** selects projects or branches.
    - Disagreements between explicit `project` and `workspace_project` fail closed. Never guess.
-   - 项目仅由当前轮显式证据或精确别名确定；`conversation_id` 仅用于溯源，不参与项目路由；二者冲突时严格拒绝。禁止猜测。
+   - 项目仅由当前轮显式证据、精确别名或用户确认绑定的 `continuity_id` 确定；`conversation_id` 仅用于溯源，不参与项目路由；`project` 与 `workspace_project` 冲突时严格拒绝，禁止猜测。
 
 3. **Plan-Approval-Execute Governance / 计划-授权-执行治理**
    - High-impact mutations (`litsan_project_manage`, `litsan_memory` L3/L4, `litsan_project` Architecture, `litsan_skill` revision/retirement) require a two-phase handshake:
-     `action=plan` -> show user full proposed content -> user explicit approval -> `action=execute` with `authorization_id`.
-   - 高影响变更一律采用两阶段闭环：`plan` 返回单次授权标识与影响说明 -> 全文展示给用户并获明确授权 -> `execute` 凭 `authorization_id` 执行。
+     `action=plan` -> show user full proposed content -> user explicit approval -> `action=execute` with `authorization_id` (and `confirmation_evidence_ref` for L3/L4).
+   - 高影响变更一律采用两阶段闭环：`plan` 返回单次授权标识与影响说明 -> 全文展示给用户并获明确授权 -> `execute` 凭 `authorization_id`（L3/L4 还须附确认轮 `confirmation_evidence_ref`）执行。
 
 4. **Progressive Disclosure / 渐进式呈现模型**
-   - `litsan_context` returns brief bounded envelopes with extractive outlines and query-relevant passages.
-   - Full content is hydrated on demand using exact `evidenceRef` via `litsan_memory action=load` or `litsan_project action=architecture`.
-   - `litsan_context` 返回瘦身摘要与高相关段落；正文仅在需要时凭 exact `evidenceRef` 按需水合。
+   - `litsan_context` defaults to `detail="index"` (compact map); `detail="brief"` packs bounded excerpts and `detail="full"` includes diagnostics.
+   - Selective or full content is hydrated on demand using exact `evidenceRef` via `litsan_memory action=load` (`section` / `fact_id` / `max_chars` / `full`) or `litsan_project action=architecture`.
+   - `litsan_context` 默认返回 `index` 紧凑目录（`brief` 返回打包摘录，`full` 含诊断）；正文仅在需要时凭 exact `evidenceRef` 按 `section` / `fact_id` 局部水合。
 
 5. **Small Ack for Turn Telemetry / Turn 日志精简确认**
    - `litsan_turn` actions (`open`, `checkpoint`, `commit`, `failed`, `truncated`) return a compact acknowledgement without echoing submitted texts. `resume` retains its read payload.
@@ -37,14 +38,15 @@ LITSAN 模型上下文协议（MCP）工具、治理契约与渐进式呈现架�
 
 ### 1. `litsan_context`
 - **Description / 描述**:
-  - EN: Reads long-term memory at the start of a task. Bounded extractive brief with query-matched passages. Returns `turnKnowledgePlan` for role assignments. Downstream tools must pass through exact `evidenceRef`.
-  - 中文：任务开始时调用一次读取长期记忆。采用抽取式大纲与高相关段落预算控制。返回 `turnKnowledgePlan` 指引知识角色。下游工具必须原样回传 exact `evidenceRef`。
+  - EN: On-demand memory search. Call only when prior decisions, conventions, history, or reasons would help. Default `detail="index"` returns a compact index (titles, matched facts, `fact_ids`, `evidence`, `updated`, `score`, `stale_days`, `superseded`); load needed entries with `litsan_memory action=load`. `brief` packs bounded excerpts; `full` includes diagnostics. Downstream tools must pass through exact `evidenceRef`.
+  - 中文：按需记忆检索，仅在历史决策、约定、背景或原因对当前任务有帮助时调用。默认 `detail="index"` 返回紧凑目录（标题、命中事实、`fact_ids`、`evidence`、`updated`、`score`、`stale_days`、`superseded`），再用 `litsan_memory action=load` 局部加载所需条目；`brief` 返回打包正文，`full` 含诊断。下游工具必须原样回传 exact `evidenceRef`。
 - **Parameters / 参数**:
-  - `query`: Current user request or prompt / 当前用户请求或需要补充上下文的问题。
-  - `detail`: `"brief"` (default, diet mode) or `"full"` (retains unabridged payload) / 输出模式：brief（默认）或 full。
+  - `query`: Current user request or specific question / 当前用户请求或具体检索问题。
+  - `detail`: `"index"` (default, compact map), `"brief"` (packed excerpts), or `"full"` (with diagnostics) / 输出模式：`index`（默认，紧凑目录）、`brief`（打包正文）或 `full`（含诊断）。
+  - `since_days`: Optional recency window (1–3650 days) filtering timeline facts and recent turns / 可选时间窗口：仅召回最近 N 天内的时间线事实与近期对话。
   - `max_content_bytes`: Total byte budget clamp [2,000, 512,000] / 总内容字节预算上限。
   - `conversation_id`: Transport provenance; does not route project / 可选 transport provenance；不参与项目选择。
-  - `continuity_id`: Continuity provenance; does not route project / 可选 continuity provenance；不参与项目选择。
+  - `continuity_id`: Explicit continuity key; user-assigned bindings may select the project / 显式 continuity 键，用户确认绑定后可参与项目选择。
   - `project`: Explicit project canonical slug or alias / 明确项目 slug。
   - `workspace_project`: Workspace-detected project slug; rejects if conflicts / 工作区解析项目；冲突时拒绝。
   - `branch`: Optional project branch scope / 可选项目内 Branch id/name。
@@ -58,7 +60,11 @@ LITSAN 模型上下文协议（MCP）工具、治理契约与渐进式呈现架�
   - EN: L1 raw turn lifecycle ledger. Call `open` at task start, `checkpoint` for audit milestones, and `commit` before final response. Returns small ack without echoing full texts.
   - 中文：L1 原始 turn 日志。任务开始 action=open，审计节点 action=checkpoint，完成前 action=commit。返回精简 ack，不回显正文。
 - **Parameters / 参数**:
-  - `action`: `open | checkpoint | commit | failed | truncated | resume | record`.
+  - `action`: `open | checkpoint | commit | failed | truncated | resume | assign | record`.
+  - EN: `assign` binds a `continuity_id` to a user-confirmed `project` (or `keep_global=true`) after `project_resolution` asks the user.
+  - 中文：`assign` 在 `project_resolution` 向用户确认后，将 `continuity_id` 绑定到明确项目或 `keep_global=true`。
+  - `keep_global`: Optional (`open`/`record`/`assign`): `true` only for one-off trivia; never for personal or shared projects / 仅一次性闲聊/常识问答设 `true`。
+  - `turn_summary`: Optional (`record`/`commit`): 1–2 sentence self-report summary (≤300 chars; never evidence) / 可选简短轮次摘要（≤300 字符，不作证据）。
   - EN: `record` requires `user_text` and `assistant_text`, writes one complete turn, and returns the commit acknowledgement plus `binding` when workstream binding applies.
   - 中文：`record` 必须提供 `user_text` 和 `assistant_text`，一次写入完整轮次；返回 commit 确认，适用工作流绑定时附带 `binding`。
   - EN: `origin`: `user | agent | automation`; defaults to `user` on open/record and cannot change after open. Omitted origin, trigger and initiator inherit stored values on later writes.
@@ -102,11 +108,17 @@ EN: A `timeline_digest` card distills up to ten source L2 events into at most fo
 
 ### 3. `litsan_memory`
 - **Description / 描述**:
-  - EN: Progressive-disclosure memory hydration and explicit user-authorized L3/L4 governance. `load` hydrates an exact `evidenceRef`. `why` reviews revision causality. `plan` prepares full canonical replacement; `execute` applies after user approval.
-  - 中文：Progressive-disclosure 记忆读取与 L3/L4 治理。action=load 水合单条记忆；action=why 查看证据链；action=plan 准备替换；action=execute 凭 authorization_id 与 confirmation_evidence_ref 执行。
+  - EN: Progressive-disclosure memory hydration, retrieval trace explanation, and explicit user-authorized L3/L4 governance. `load` hydrates an exact `evidenceRef` (supports selective `section`/`fact_id`, bounded truncation by default, and metadata omission). `why` reviews revision causality. `retrieval_explain` inspects trace trimming. `plan` prepares full canonical replacement; `execute` applies after user approval.
+  - 中文：Progressive-disclosure 记忆读取、检索裁切解释与 L3/L4 治理。`action=load` 按 exact `evidenceRef` 水合（支持 `section`/`fact_id` 局部读取、超长默认安全截断与省略内部 metadata）；`action=why` 查看证据链；`action=retrieval_explain` 查看召回裁切；`action=plan` 准备替换；`action=execute` 凭 `authorization_id` 与 `confirmation_evidence_ref` 执行。
 - **Parameters / 参数**:
-  - `action`: `load | why | plan | execute`.
+  - `action`: `load | why | retrieval_explain | plan | execute`.
   - `evidence_ref`: Exact evidence reference from context / exact evidenceRef。
+  - `section`: (`load`) Heading keyword to selectively load matching sections of L2/L3/L4 / 按章节标题关键词局部加载 L2/L3/L4。
+  - `fact_id`: (`load`) Load a single atomic fact and its parent section / 按 `fact_id` 局部加载单条原子事实及所属章节。
+  - `max_chars`: (`load`) Max returned chars (oversized L2/L3 default-truncated to 24,000, latest tail for L2) / 返回正文最大字符上限。
+  - `full`: (`load`) Set `true` to disable default truncation and return full text / 设 `true` 关闭安全截断返回全文。
+  - `include_metadata`: (`load`) Set `true` to include internal `fact_metadata` (default `false`) / 是否附带内部 `fact_metadata`（默认 `false`）。
+  - `trace_id`: (`retrieval_explain`) `retrievalTrace.trace_id` from `litsan_context` / 检索追踪 ID。
   - `query`: Concrete query for WHY review / 待审查因果或背景的问题。
   - `max_sources`: Max evidence items per section (default 4) / 每节最大证据数。
   - `kind`: `l3` (project durable) or `l4` (account profile) / 记忆层级。
@@ -117,6 +129,11 @@ EN: A `timeline_digest` card distills up to ten source L2 events into at most fo
   - `note`: Short reason for mutation / 变更原因简述。
   - `authorization_id`: One-time approval id / 单次授权标识。
   - `confirmation_evidence_ref`: Confirmation turn L1 reference / 用户确认轮 l1:<event-id>。
+
+### 3b. `litsan_card`
+- **Description / 描述**:
+  - EN: Maintenance card queue inspection and explicit/background card draining (`queue_status | next | submit | release | inline_claim | inline_load`). Ordinary user turns run with `conversation_maintenance=off` and do not claim cards; background workers or explicit user-requested drains use `lane="hot"` (recent 14d, `order="hot_first"`) or `lane="debt"` (older backlog quarantine), optionally batching up to `count=5` cards and `submissions[]`.
+  - 中文：维护卡队列查询与后台/显式清卡工具（`queue_status | next | submit | release | inline_claim | inline_load`）。日常回合默认不领卡；后台 worker 或用户显式清卡可按 `lane="hot"`（近 14 天热道，`order="hot_first"`）或 `lane="debt"`（历史欠账隔离）领取，并支持最多 5 张的批量领取/提交。
 
 ### 4. `litsan_branch`
 - **Description / 描述**:

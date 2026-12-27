@@ -21,9 +21,9 @@ FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS build
 ARG TARGETARCH
 WORKDIR /src
 
-# Local embedding model (Xenova/all-MiniLM-L6-v2, q8), baked into the image so
-# first start needs no network (the model is arch-independent). Revision and
-# SHA-256 are pinned in docker/fetch-model.mjs.
+# Local bilingual embedding model (Xenova/multilingual-e5-small, q8), baked into
+# the image so first start needs no network (the model is arch-independent).
+# Revision and SHA-256 are pinned in docker/fetch-model.mjs.
 COPY docker/fetch-model.mjs /tmp/fetch-model.mjs
 RUN node /tmp/fetch-model.mjs /opt/litsan-models
 
@@ -75,6 +75,8 @@ ENV NODE_ENV=production \
     HOME=/data/home \
     LITSAN_HOME=/data \
     LITSAN_EMBEDDING_MODEL_ROOT=/opt/litsan-models \
+    LITSAN_EMBEDDING_MODEL=Xenova/multilingual-e5-small \
+    LITSAN_DERIVED_FACT_EMBEDDING_MODEL=Xenova/multilingual-e5-small \
     LITSAN_CORE_PORT=18960 \
     LITSAN_GATEWAY_INTERNAL_PORT=3101 \
     LITSAN_LISTEN_PORT=3001

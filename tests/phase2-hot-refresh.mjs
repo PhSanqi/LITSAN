@@ -377,7 +377,7 @@ test('card-worker supports lane args and OpenAI-compatible API with response_for
   }
 });
 
-test('memory-core recall_events retention prunes unbounded log growth to 10,000 rows', async () => {
+test('memory-core recall_events retention prunes unbounded log growth to 2,000 rows', async () => {
   const { MemoryDb } = await import('../vendor/memory-core/src/storage/db.js');
   const { Repositories } = await import('../vendor/memory-core/src/storage/repositories.js');
   const root = await createTestRoot('phase2-core-prune-');
@@ -398,14 +398,14 @@ test('memory-core recall_events retention prunes unbounded log growth to 10,000 
     tx();
     assert.equal(db.prepare('SELECT COUNT(*) AS c FROM recall_events').get().c, 10050);
     const deleted = repos.runtime.pruneLogTable('recall_events');
-    assert.equal(deleted, 50);
-    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM recall_events').get().c, 10000);
-    assert.equal(db.prepare('SELECT id FROM recall_events ORDER BY rowid ASC LIMIT 1').get().id, 're_00050');
+    assert.equal(deleted, 8050);
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM recall_events').get().c, 2000);
+    assert.equal(db.prepare('SELECT id FROM recall_events ORDER BY rowid ASC LIMIT 1').get().id, 're_08050');
     assert.equal(db.prepare('SELECT id FROM recall_events ORDER BY rowid DESC LIMIT 1').get().id, 're_10049');
     repos.runtime.insertRecallEvent({
       id: 're_live_1', userId: 'u1', query: 'q', layers: [], hitMemoryIds: [], request: {}, createdAt: '2026-12-23T00:00:00Z'
     });
-    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM recall_events').get().c, 10001);
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM recall_events').get().c, 2001);
   } finally {
     memoryDb.close();
     await rm(root, { recursive: true, force: true });
