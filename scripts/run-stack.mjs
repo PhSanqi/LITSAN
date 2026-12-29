@@ -103,23 +103,24 @@ const env = Object.fromEntries((await readFile(envPath, "utf8")).replace(/^\uFEF
   .filter((line) => line && !line.trimStart().startsWith("#"))
   .map((line) => {
     const index = line.indexOf("=");
-    if (index <= 0 || !/^MEMHUB_[A-Z0-9_]+$/.test(line.slice(0, index))) {
+    if (index <= 0 || !/^(?:MEMHUB_|LITSAN_)[A-Z0-9_]+$/.test(line.slice(0, index))) {
       throw new Error("invalid LITSAN environment file");
     }
     return [line.slice(0, index), line.slice(index + 1)];
   }));
+const publicHost = env.MEMHUB_PUBLIC_HOST || env.LITSAN_PUBLIC_HOST;
 const coreUrl = `http://127.0.0.1:${corePort}/health`;
 const gatewayUrl = `http://127.0.0.1:${gatewayPort}/memhub/health`;
 const services = [
   {
     name: "core", kind: "core", entrypoint: coreEntry, cwd: repoRoot,
     args: ["--config", configPath, "--host", "127.0.0.1", "--port", String(corePort), "--db", dbPath],
-    healthUrl: coreUrl
+    healthUrl: coreUrl, env: { ...env }
   },
   {
     name: "gateway", kind: "gateway", entrypoint: gatewayEntry, cwd: repoRoot,
     args: ["--http", String(gatewayPort), "--http-path", "/mcp", "--state-root", stateRoot,
-      "--memory-url", `http://127.0.0.1:${corePort}`, ...(env.MEMHUB_PUBLIC_HOST ? ["--public-host", env.MEMHUB_PUBLIC_HOST] : [])],
+      "--memory-url", `http://127.0.0.1:${corePort}`, ...(publicHost ? ["--public-host", publicHost] : [])],
     healthUrl: gatewayUrl, env: { ...env, MEMHUB_MEMORY_URL: `http://127.0.0.1:${corePort}` }
   }
 ];

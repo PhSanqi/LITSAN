@@ -87,18 +87,31 @@ if (Test-Path $StackLock) {
 & $Node $StackEntry --home $StateRoot --action preflight
 if ($LASTEXITCODE -ne 0) { throw "LITSAN ports or stack ownership are not clear; refusing unsafe reinstall" }
 
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$OwnerUserId = "local-user"
+$PreservedLitsanLines = @()
+if (Test-Path $EnvPath) {
+  $ExistingEnvLines = @(Get-Content $EnvPath | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith("#") })
+  $ExistingOwnerUser = @($ExistingEnvLines | Where-Object { $_ -match '^MEMHUB_OWNER_USER_ID=' } | Select-Object -Last 1)
+  if ($ExistingOwnerUser.Count -eq 1) {
+    $CandidateOwnerUser = $ExistingOwnerUser[0].Substring("MEMHUB_OWNER_USER_ID=".Length).Trim()
+    if ($CandidateOwnerUser) { $OwnerUserId = $CandidateOwnerUser }
+  }
+  $PreservedLitsanLines = @($ExistingEnvLines | Where-Object { $_ -match '^LITSAN_[A-Z0-9_]+=' -and $_ -notmatch '^LITSAN_PUBLIC_HOST=' })
+}
+
 if (-not $MemoryToken) {
   $MemoryToken = New-LitsanMemoryToken
   $Config = @{
     memmyMemory = @{
-      version = 1; userId = "local-user"; roleRouting = @{ summary = "follow"; evolution = "follow" }
+      version = 1; userId = $OwnerUserId; roleRouting = @{ summary = "follow"; evolution = "follow" }
       storage = @{ mode = "local"; backend = "sqlite"; sqlitePath = (Join-Path $MemoryDir "memory.sqlite"); endpoint = "http://127.0.0.1:18960"; token = $MemoryToken }
       algorithm = @{ enableMemoryAdd = $true; enableMemorySearch = $true; enableQueryRewrite = $false }
       agentAccess = @{ autoScanKnownAgents = $false; watchFileChanges = $false; autoInjectSkill = $false }
     }
     providers = @{}; modelAssignments = @{ default = $null; memorySummary = $null; memoryEvolution = $null; embedding = $null; asr = $null; imageGeneration = $null }; modelPresets = @{}; app = @{}
   }
-  $Config | ConvertTo-Json -Depth 12 | Set-Content -Encoding UTF8 $ConfigPath
+  [System.IO.File]::WriteAllText($ConfigPath, ($Config | ConvertTo-Json -Depth 12) + "`r`n", $Utf8NoBom)
 }
 
 $Accounts = (& $Node $McpEntry account list --state-root $ControlRoot | ConvertFrom-Json)
@@ -112,13 +125,14 @@ $AccountId = $Account.account_id
 $EnvironmentLines = @(
   "MEMHUB_ACCOUNT_ID=$AccountId"
   "MEMHUB_OWNER_ACCOUNT_ID=$AccountId"
-  "MEMHUB_OWNER_USER_ID=local-user"
+  "MEMHUB_OWNER_USER_ID=$OwnerUserId"
   "MEMHUB_MEMORY_TOKEN=$MemoryToken"
   "MEMHUB_MEMORY_URL=http://127.0.0.1:18960"
   "MEMHUB_STATE_ROOT=$ControlRoot"
 )
 if ($PublicHost) { $EnvironmentLines += "MEMHUB_PUBLIC_HOST=$PublicHost" }
-$EnvironmentLines | Set-Content -Encoding UTF8 $EnvPath
+if ($PreservedLitsanLines.Count -gt 0) { $EnvironmentLines += $PreservedLitsanLines }
+[System.IO.File]::WriteAllText($EnvPath, ($EnvironmentLines -join "`r`n") + "`r`n", $Utf8NoBom)
 
 $StackLauncher = Join-Path $RuntimeDir "stack.cmd"
 @"

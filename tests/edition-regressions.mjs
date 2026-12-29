@@ -216,6 +216,8 @@ assert.doesNotMatch(managedStack, /--mode|bridge-port|capture-path|local\.env|se
 assert.match(managedStack, /exactWindowsStackInvocation/);
 assert.match(managedStack, /GetOwnerSid/);
 assert.match(managedStack, /owner_verified: verified/);
+assert.match(managedStack, /\|LITSAN_\)\[A-Z0-9_\]\+/);
+assert.match(managedStack, /healthUrl:\s*coreUrl,\s*env:\s*\{\s*\.\.\.env\s*\}/);
 assert.match(windowsStackOwner, /Get-CimInstance -ClassName Win32_Process -Filter/);
 assert.match(windowsStackOwner, /CreationDate/);
 assert.match(windowsStackOwner, /ExecutablePath/);
